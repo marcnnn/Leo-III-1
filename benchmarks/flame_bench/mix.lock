@@ -1,0 +1,5 @@
+%{
+  "flame": {:hex, :flame, "0.5.4", "a9546adfa10072baf6af1bf9fc8f3b0a3e8b2c0bd81a24b8089cced703cf51d7", [:mix], [{:castore, ">= 0.0.0", [hex: :castore, repo: "hexpm", optional: true]}, {:jason, ">= 0.0.0", [hex: :jason, repo: "hexpm", optional: true]}], "hexpm", "4e0bd468a79f2f67a01543aa95da0d2b6c56d51313e64b8a57ddd62f47865a02"},
+  "flame_slurm_backend": {:git, "https://github.com/marcnnn/flame_slurm_backend.git", "2d0b6838e878bf5f271ee395f3398f439f13db07", []},
+  "jason": {:hex, :jason, "1.4.5", "2e3a008590b0b8d7388c20293e9dcc9cf3e5d642fd2a114e4cbbb52e595d940a", [:mix], [{:decimal, "~> 1.0 or ~> 2.0 or ~> 3.0", [hex: :decimal, repo: "hexpm", optional: true]}], "hexpm", "b0c823996102bcd0239b3c2444eb00409b72f6a140c1950bc8b457d836b30684"},
+}

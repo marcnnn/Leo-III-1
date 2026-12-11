@@ -1,4 +1,4 @@
-# Usage: mix run ../scripts/astraea_eval_split.exs smoke|dev|extended [concurrency] [--competitive] [--width N] [--lemma-bus] [--csv PATH]
+# Usage: mix run ../scripts/astraea_eval_split.exs smoke|dev|extended [concurrency] [--competitive] [--width N] [--lemma-bus] [--csv PATH] [--timeout MS]
 alias Astraea.{Portfolio, TptpCorpus}
 args = System.argv()
 split = String.to_existing_atom(Enum.at(args, 0, "smoke"))
@@ -16,6 +16,12 @@ width = case Enum.find_index(args, &(&1 == "--width")) do
   i -> args |> Enum.at(i + 1) |> String.to_integer()
 end
 lemma_bus? = "--lemma-bus" in args
+timeout_ms = case Enum.find_index(args, &(&1 == "--timeout")) do
+  nil -> 2_500
+  i -> args |> Enum.at(i + 1) |> String.to_integer()
+end
+# A problem that outlives four times its budget is killed and counted as a timeout.
+task_timeout = timeout_ms * 4 + 25_000
 csv = case Enum.find_index(args, &(&1 == "--csv")) do
   nil -> nil
   i -> Enum.at(args, i + 1)
@@ -28,7 +34,7 @@ counter = :atomics.new(1, [])
 results =
   entries
   |> Task.async_stream(fn e ->
-    opts = [tptp_root: root, timeout_ms: 2_500, competitive: competitive?]
+    opts = [tptp_root: root, timeout_ms: timeout_ms, competitive: competitive?]
     opts = if width, do: Keyword.put(opts, :strategies, Portfolio.wide_strategies(width)), else: opts
     opts = if lemma_bus?, do: Keyword.put(opts, :lemma_bus, true), else: opts
     t0 = System.monotonic_time(:millisecond)
@@ -40,9 +46,9 @@ results =
       IO.puts("Progress: #{idx}/#{total} (last: #{e.problem} -> #{status_tag})")
     end
     {e, res, ms}
-  end, max_concurrency: conc, timeout: 35_000, on_timeout: :kill_task)
+  end, max_concurrency: conc, timeout: task_timeout, on_timeout: :kill_task)
   |> Enum.zip(entries)
-  |> Enum.map(fn {{:ok, {e, r, ms}}, _} -> {e, r, ms}; {{:exit, _}, e} -> {e, :timeout, 35_000} end)
+  |> Enum.map(fn {{:ok, {e, r, ms}}, _} -> {e, r, ms}; {{:exit, _}, e} -> {e, :timeout, task_timeout} end)
 
 if csv do
   rows = for {e, r, ms} <- results do
@@ -52,9 +58,11 @@ if csv do
       {t, _} -> {t, %{}}
       t -> {t, %{}}
     end
-    Enum.join([e.problem, e.status, tag, stats |> Map.get(:winning_strategy) |> inspect() |> String.replace(",", ";"), ms], ",")
+    avatar = [:avatar_splits, :avatar_models, :avatar_locked] |> Enum.map(&Map.get(stats, &1, ""))
+    unchecked = :avatar_unchecked in Map.get(stats, :incomplete_reasons, [])
+    Enum.join([e.problem, e.status, tag, stats |> Map.get(:winning_strategy) |> inspect() |> String.replace(",", ";"), ms] ++ avatar ++ [unchecked], ",")
   end
-  File.write!(csv, "problem,status,result,winner,ms\n" <> Enum.join(rows, "\n") <> "\n")
+  File.write!(csv, "problem,status,result,winner,ms,avatar_splits,avatar_models,avatar_locked,avatar_unchecked\n" <> Enum.join(rows, "\n") <> "\n")
 end
 
 results = Enum.map(results, fn {e, r, _ms} -> {e, r} end)

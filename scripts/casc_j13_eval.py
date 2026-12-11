@@ -4,8 +4,20 @@
 Evaluates:
   1. Astraea (newest 16-wide portfolio with FluidSup, Stated Induction, DiscriminationTree,
               and optional competitive CASC racers)
-  2. Leo-III 1.8.1 (standard baseline, with E-prover backend)
+  2. Leo-III 1.8.1 (stock, no external prover)
   3. ShotTx (multi-agent blackboard tableau prover for STT)
+
+Matched external-prover configurations (both provers get the same external
+provers and use them the same way, by cooperation during search, never by racing
+them on the original problem):
+  leo3_e / astraea_e        first-order E only, as in Leo-III's CASC entries
+                            (`--atp e=eprover`, contrib/portfolio/run_portfolio)
+  leo3_casc / astraea_casc  E-HO, Vampire and cvc5, the external provers of the
+                            `astraea` competitive mode, all of them CASC THF entrants
+Astraea cooperates from one portfolio worker, with Leo-III's encoding and defaults (15 s per
+call, every 35 iterations, at most 2 calls at once) and, like Leo-III, accepts
+external answers it cannot reconstruct (`trust_external`); the `verification`
+column tells kernel-checked answers apart from trusted ones.
 
 Problems are executed sequentially to avoid CPU cache and memory interference.
 Real-time progress is streamed to CSV.
@@ -33,8 +45,24 @@ STATUS_RE = re.compile(r"^% SZS status (\w+)", re.M)
 
 FIELDS = [
     "problem", "division", "prover", "timeout_s", "szs_status", "solved",
-    "wall_s", "timestamp", "detail"
+    "wall_s", "timestamp", "verification", "detail"
 ]
+
+ANSWER_RE = re.compile(r"^% Astraea answer: (\w+)", re.M)
+
+# External provers of the matched configurations: Astraea spec names and Leo-III
+# `--atp name=path` arguments (Leo-III drives cvc5 through its cvc4 interface).
+EXTERNALS = {
+    "e": {"astraea": ["eprover"], "leo3": [("e", "tools/eprover/bin/eprover")]},
+    "casc": {
+        "astraea": ["eprover_ho", "vampire", "cvc5"],
+        "leo3": [
+            ("e", "tools/eprover-ho/bin/eprover-ho"),
+            ("vampire", "tools/vampire/bin/vampire"),
+            ("cvc4", "tools/cvc5/bin/cvc5"),
+        ],
+    },
+}
 
 
 def run_cmd_with_timeout(cmd, cwd, env, timeout_s):
@@ -78,10 +106,12 @@ def run_cmd_with_timeout(cmd, cwd, env, timeout_s):
         status = "GaveUp"
 
     solved = 1 if status in ("Theorem", "Unsatisfiable", "ContradictoryAxioms") else 0
+    a = ANSWER_RE.search(out)
     return {
         "status": status,
         "solved": solved,
         "wall_s": round(wall_s, 3),
+        "verification": a.group(1) if a else "",
         "out_snippet": out[:300].replace("\n", " ").strip()
     }
 
@@ -144,7 +174,36 @@ def main():
             print(f"[{idx}/{len(problems)}] ({division}) {prob}:")
 
             for prover in args.provers:
-                if prover in ("astraea", "astraea_competitive", "astraea_internal"):
+                if prover in ("astraea_e", "astraea_casc"):
+                    timeout_ms = int(args.timeout * 1000)
+                    names = EXTERNALS[prover.split("_", 1)[1]]["astraea"]
+                    coop = ", ".join(f"{{:{n}, [timeout_ms: 15_000, encoding: :leo3]}}" for n in names)
+                    elixir_expr = (
+                        f'alias Astraea.Portfolio;\n'
+                        f'coop = [cooperate: [{coop}], cooperate_interval: 35, cooperate_max_jobs: 2];\n'
+                        f'strategies = Portfolio.wide_strategies(16) |> List.update_at(0, fn {{n, o}} -> {{n, o ++ coop}} end);\n'
+                        f'path = "{prob_path}";\n'
+                        f'opts = [tptp_root: "{tptp_root}", timeout_ms: {timeout_ms}, trust_external: true, strategies: strategies];\n'
+                        f'res = Portfolio.prove_file(path, opts);\n'
+                        f'kind = case res do\n'
+                        f'  {{:proved, _, %{{external_assist: _}}}} -> "lcf_external_assist"\n'
+                        f'  {{:proved, _, _}} -> "lcf"\n'
+                        f'  {{:proved_external, _}} -> "trusted_external"\n'
+                        f'  _ -> "none"\n'
+                        f'end;\n'
+                        f'status_str = res |> Portfolio.szs_status() |> Atom.to_string() |> Macro.camelize();\n'
+                        f'IO.puts("% SZS status #{{status_str}} for #{{Path.basename(path)}}");\n'
+                        f'IO.puts("% Astraea answer: #{{kind}}")\n'
+                    )
+                    cmd = ["mix", "run", "-e", elixir_expr]
+                    cwd = REPO / "astraea"
+                elif prover in ("leo3_e", "leo3_casc"):
+                    atps = EXTERNALS[prover.split("_", 1)[1]]["leo3"]
+                    cmd = ["leo3", str(prob_path), "-t", str(max(1, int(math.ceil(args.timeout)))), "-p"]
+                    for name, rel in atps:
+                        cmd += ["--atp", f"{name}={home / rel}"]
+                    cwd = REPO
+                elif prover in ("astraea", "astraea_competitive", "astraea_internal"):
                     mode = "internal" if prover == "astraea_internal" else ("competitive" if prover == "astraea_competitive" else args.astraea_mode)
                     timeout_ms = int(args.timeout * 1000)
                     if mode == "cli":
@@ -193,13 +252,14 @@ def main():
                     "solved": res["solved"],
                     "wall_s": res["wall_s"],
                     "timestamp": datetime.now().isoformat(),
+                    "verification": res["verification"],
                     "detail": res["out_snippet"]
                 }
                 writer.writerow(row)
                 results.append(row)
 
                 mark = "✓ SOLVED" if res["solved"] else f"✗ {res['status']}"
-                print(f"    {prover:<8}: {mark:<12} ({res['wall_s']}s)")
+                print(f"    {prover:<8}: {mark:<12} ({res['wall_s']}s) {res['verification']}")
 
     # Summarize
     summary = {}
@@ -214,7 +274,9 @@ def main():
             "total_solved": tot_solved,
             "tne_solved": tne_solved,
             "teq_solved": teq_solved,
-            "avg_solve_time_s": round(avg_time, 2)
+            "avg_solve_time_s": round(avg_time, 2),
+            "verified_solved": sum(r["solved"] for r in p_res if r["verification"].startswith("lcf")),
+            "trusted_solved": sum(r["solved"] for r in p_res if r["verification"] == "trusted_external")
         }
 
     with open(out_json, "w") as f:
