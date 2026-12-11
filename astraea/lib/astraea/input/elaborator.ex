@@ -784,7 +784,7 @@ defmodule Astraea.Input.Elaborator do
         true ->
           operand(ctx, args, predicate_expectation(expected), fn
             {:fun, t, @o} -> t
-            other -> reject!("#{kind} applied to a term of type #{IR.show(other)}")
+            other -> reject!("#{big_symbol(kind)} applied to a term of type #{IR.show(other)}")
           end)
       end
 
@@ -813,6 +813,11 @@ defmodule Astraea.Input.Elaborator do
     {ctx, term} = beta_all(ctx, term, pre)
     apply_args(ctx, term, rest)
   end
+
+  defp big_symbol(:big_forall), do: "!!"
+  defp big_symbol(:big_exists), do: "??"
+  defp big_symbol(:big_choice), do: "@@+"
+  defp big_symbol(:big_desc), do: "@@-"
 
   # An unapplied `!!`, `??`, `@@+` or `@@-` is expected at `(T > $o) > _`.
   defp predicate_expectation({:fun, {:fun, t, @o}, _}), do: {:fun, t, nil}
