@@ -118,12 +118,14 @@ defmodule Astraea.Portfolio do
   end
 
   @doc """
-  Up to 16 concurrent strategies (Pillar 5 of `Notes/beating_zipperposition_plan.md`):
+  Up to 18 concurrent strategies (Pillar 5 of `Notes/beating_zipperposition_plan.md`):
   the four defaults, the dedicated `:funcspec` and `:eval_reflection` strategies,
   one strategy per calculus extension (FluidSup, induction, special instances), and
-  variations of selection, unification bounds and premise selection. Strategies
-  are ordered by expected value, so `wide_strategies(n)` takes the `n` best; pass
-  the result as `:strategies` to `prove_lowered/2`.
+  variations of selection, unification bounds and premise selection. The last two
+  repeat the AVATAR defaults with other branch choices (`:avatar_branch`), so they
+  follow other SAT models. Strategies are ordered by expected value, so
+  `wide_strategies(n)` takes the `n` best (16 by default); pass the result as
+  `:strategies` to `prove_lowered/2`.
   """
   @spec wide_strategies(pos_integer()) :: [strategy_spec()]
   def wide_strategies(width \\ 16) when width >= 1 do
@@ -145,7 +147,9 @@ defmodule Astraea.Portfolio do
       {:goal_flex_all, Keyword.put(goal_opts, :flex_resolution, :all)},
       {:wide_sine_weight, Keyword.merge(inline_opts, sine_limit: 120, inline_bridges: false)},
       {:goal_age_heavy, Keyword.put(goal_opts, :pick_ratio, score: 1, age: 1)},
-      {:complete_saturation, [sine_limit: nil]}
+      {:complete_saturation, [sine_limit: nil]},
+      {:broad_avatar_last, Keyword.put(broad_opts, :avatar_branch, :last)},
+      {:tight_avatar_random, Keyword.put(tight_opts, :avatar_branch, {:random, 1})}
     ]
 
     Enum.take(defaults ++ extra, width)
@@ -303,7 +307,7 @@ defmodule Astraea.Portfolio do
 
         {pid, mon_ref} =
           spawn_monitor(fn ->
-            res = lowered |> Prover.prove_lowered(merged_opts) |> model_answer(conjecture?)
+            res = lowered |> prove_relaxing(merged_opts, deadline_ms) |> model_answer(conjecture?)
             send(parent, {race_ref, self(), strat_name, res})
           end)
 
@@ -405,6 +409,48 @@ defmodule Astraea.Portfolio do
   def szs_status({:error, {:lcf_verification_failed, _, _}}), do: :error
   def szs_status({:error, _reason}), do: :error
   def szs_status({_tag, stats}) when is_map(stats), do: Map.get(stats, :szs, :gave_up)
+
+  # Time a relaxed restart needs at least to be worth starting.
+  @min_relax_ms 300
+
+  # A strategy that saturates incompletely (SInE, clause limits, unification bounds)
+  # with time left restarts with relaxed limits (`relax/1`), at most `:relax_rounds`
+  # times (default 2), instead of idling until the deadline.
+  defp prove_relaxing(lowered, opts, deadline_ms) do
+    opts =
+      Keyword.put(opts, :timeout_ms, max(deadline_ms - System.monotonic_time(:millisecond), 0))
+
+    rounds = Keyword.get(opts, :relax_rounds, 2)
+
+    case Prover.prove_lowered(lowered, opts) do
+      {:saturated, %{complete: false}} = res when rounds > 0 ->
+        if deadline_ms - System.monotonic_time(:millisecond) >= @min_relax_ms,
+          do:
+            prove_relaxing(
+              lowered,
+              opts |> relax() |> Keyword.put(:relax_rounds, rounds - 1),
+              deadline_ms
+            ),
+          else: res
+
+      res ->
+        res
+    end
+  end
+
+  defp relax(opts) do
+    double = fn
+      n when is_integer(n) -> n * 2
+      other -> other
+    end
+
+    opts
+    |> Keyword.merge(sine_limit: nil, sine: nil, relevance_filter: nil)
+    |> Keyword.update(:max_clause_lits, :infinity, double)
+    |> Keyword.update(:max_clause_weight, :infinity, double)
+    |> Keyword.update(:unify_depth, 4, &(&1 + 2))
+    |> Keyword.update(:unifier_count, 4, &(&1 + 2))
+  end
 
   # A saturated clause set is a model only if the search was complete.
   defp model_answer({:saturated, stats} = res, conjecture?) do

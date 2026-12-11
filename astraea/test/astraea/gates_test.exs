@@ -2,7 +2,16 @@ defmodule Astraea.GatesTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Astraea.{Arena, Compressor, Native, Portfolio, ProofChecker, Prover, TptpCorpus, TptpLower}
+  alias Astraea.{
+    Arena,
+    Compressor,
+    Native,
+    Portfolio,
+    ProofChecker,
+    Prover,
+    TptpCorpus,
+    TptpLower
+  }
 
   # ---------------------------------------------------------------------------
   # Gate 1: StreamData HOL & Arena Invariants
@@ -10,11 +19,13 @@ defmodule Astraea.GatesTest do
 
   @tag :gate1
   property "Gate 1: 12-byte flat binary node encoding roundtrips losslessly" do
-    check all tag <- integer(1..11),
-              flags <- integer(0..255),
-              type_id <- integer(0..65_535),
-              left <- integer(0..1_000_000),
-              right <- integer(0..1_000_000) do
+    check all(
+            tag <- integer(1..11),
+            flags <- integer(0..255),
+            type_id <- integer(0..65_535),
+            left <- integer(0..1_000_000),
+            right <- integer(0..1_000_000)
+          ) do
       packed = Arena.encode_node(tag, flags, type_id, left, right)
       assert byte_size(packed) == 12
       assert Arena.decode_node(packed) == {tag, flags, type_id, left, right}
@@ -23,9 +34,11 @@ defmodule Astraea.GatesTest do
 
   @tag :gate1
   property "Gate 1: content-addressed Skolem hash is invariant to Arena insertion order" do
-    check all sym_a <- string(:alphanumeric, min_length: 1, max_length: 8),
-              sym_b <- string(:alphanumeric, min_length: 1, max_length: 8),
-              noise_count <- integer(1..10) do
+    check all(
+            sym_a <- string(:alphanumeric, min_length: 1, max_length: 8),
+            sym_b <- string(:alphanumeric, min_length: 1, max_length: 8),
+            noise_count <- integer(1..10)
+          ) do
       a1 = Arena.new()
       {a1, i_to_o} = Arena.intern_type(a1, {:arrow, :i, :o})
       {a1, p1} = Arena.mk_const(a1, "pred_" <> sym_a, i_to_o)
@@ -91,7 +104,7 @@ defmodule Astraea.GatesTest do
 
   @tag :gate2
   property "Gate 2: Native Rust NIF KBO & 16-lane FVIndex match Pure Elixir Reference Oracle" do
-    check all shapes <- list_of(integer(0..4), min_length: 4, max_length: 16) do
+    check all(shapes <- list_of(integer(0..4), min_length: 4, max_length: 16)) do
       {arena, term_ids} = build_random_terms(shapes)
       flat_bin = Arena.to_flat_binary(arena)
 
@@ -159,7 +172,9 @@ defmodule Astraea.GatesTest do
     assert :ok == ProofChecker.verify_refutation(arena, valid_proof)
 
     incomplete_proof = Enum.take(valid_proof, 4)
-    assert {:error, {:not_empty_clause, _}} = ProofChecker.verify_refutation(arena, incomplete_proof)
+
+    assert {:error, {:not_empty_clause, _}} =
+             ProofChecker.verify_refutation(arena, incomplete_proof)
   end
 
   @tag :gate3
@@ -245,7 +260,14 @@ defmodule Astraea.GatesTest do
 
     assert {:ok, lowered} = TptpLower.from_string(thm_src)
     assert {:proved, p_steps, p_stats} = Portfolio.prove_lowered(lowered, timeout_ms: 1_000)
-    assert p_stats.winning_strategy in [:goal_standard, :sine_tight_unit, :full_inline_weight, :broad_breadth]
+
+    assert p_stats.winning_strategy in [
+             :goal_standard,
+             :sine_tight_unit,
+             :full_inline_weight,
+             :broad_breadth
+           ]
+
     assert :ok == ProofChecker.verify_refutation(p_stats.arena, p_steps)
   end
 

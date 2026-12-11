@@ -22,7 +22,7 @@ defmodule Astraea.CLI do
   repeated options accumulate, and the first non-option argument is the problem.
   """
 
-  alias Astraea.{Portfolio, Schedule, TptpLower, Tstp}
+  alias Astraea.{Lemmas, Portfolio, Schedule, TptpLower, Tstp}
 
   @version Mix.Project.config()[:version]
 
@@ -69,7 +69,10 @@ defmodule Astraea.CLI do
     "subsumption" => {:subsumption, :subsumption},
     "noOrdCheck1" => {:no_ord_check, {:ord_check, 1}},
     "noOrdCheck2" => {:no_ord_check, {:ord_check, 2}},
-    "noOrdCheck3" => {:no_ord_check, {:ord_check, 3}}
+    "noOrdCheck3" => {:no_ord_check, {:ord_check, 3}},
+    "green-targets" => {:green_targets, :switch},
+    "no-constraint-resolution" => {:constraint_resolution, :negated_switch},
+    "constraint-flex" => {:constraint_flex, :switch}
   }
 
   @switches ~w(p s h sos funcspec nochoice noaxiomselection consistency-only atp-race
@@ -77,7 +80,7 @@ defmodule Astraea.CLI do
                relevancefiltering processOnly cnf xLocal toTHF syntaxcheck typecheck seq
                scheduled compressProof print-signature print-clauses overlord guided encode-threaded
                standard-sine noOrdCheck1 noOrdCheck2 noOrdCheck3 no-default-types DEBUG
-               atpdebug)
+               atpdebug green-targets no-constraint-resolution constraint-flex)
 
   # Leo-III modes that print something other than a proof attempt (`leo.modules.Modes`).
   @modes ~w(processOnly toTHF syntaxcheck typecheck)
@@ -121,6 +124,9 @@ defmodule Astraea.CLI do
   \tArguments directly passed to the external prover
   --atp-call-interval <N>
   \tIterations between external prover calls
+  --atp-input <formulas|clauses>
+  \tInput sent to external provers: the formulas before the CNF, as Leo-III
+  \t(default), or the input clauses
   --atp-race
   \tAlso race the external provers on the original problem
   --trust-external
@@ -161,6 +167,10 @@ defmodule Astraea.CLI do
   \tSubsumption by matching (default) or by literal inclusion only
   --embedding-param <P>
   \tModal embedding parameter (e.g. MODALITIES_SYNTACTICAL), repeatable
+  --lemmas <file>, --lemma-cmd <command>, --lemma-ms <N>
+  \tProposed lemmas (one THF formula per line, or the output of <command> called with
+  \tthe problem path): each is proved first (N ms each, default 1000) and the proved
+  \tones are added as assumptions (see Astraea.Lemmas)
   --guided
   \tInteractive given-clause loop on stdin (Leo-III commands, "exit" continues)
   -v <0-6>
@@ -260,7 +270,15 @@ defmodule Astraea.CLI do
       elapsed = System.monotonic_time(:millisecond) - t0
       budget = max(config.timeout_ms - elapsed - reserve_ms(config.timeout_ms), 100)
 
-      result = Schedule.prove_lowered(lowered, Keyword.put(config.opts, :timeout_ms, budget))
+      result =
+        case proposed_lemmas(config, problem, budget) do
+          [] ->
+            Schedule.prove_lowered(lowered, Keyword.put(config.opts, :timeout_ms, budget))
+
+          lemmas ->
+            prove_with_lemmas(lowered, lemmas, problem, config, t0)
+        end
+
       report(result, lowered, problem, config, t0)
       if config.print_signature, do: print_signature(lowered)
       if config.print_clauses, do: print_clauses(result)
@@ -403,6 +421,65 @@ defmodule Astraea.CLI do
     e -> {:error, :input_error, Exception.message(e)}
   end
 
+  # Lemmas from `--lemmas` and `--lemma-cmd` (the command gets a fifth of the budget).
+  defp proposed_lemmas(%{lemma_file: nil, lemma_cmd: nil}, _problem, _budget), do: []
+
+  defp proposed_lemmas(config, problem, budget) do
+    from_file = if config.lemma_file, do: File.read!(config.lemma_file), else: ""
+
+    from_cmd =
+      if config.lemma_cmd do
+        task =
+          Task.async(fn -> System.cmd("sh", ["-c", config.lemma_cmd <> " \"$0\"", problem]) end)
+
+        case Task.yield(task, div(budget, 5)) || Task.shutdown(task, :brutal_kill) do
+          {:ok, {out, 0}} -> out
+          _ -> ""
+        end
+      else
+        ""
+      end
+
+    (from_file <> "\n" <> from_cmd)
+    |> String.split("\n")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "%")))
+    |> Enum.map(fn line ->
+      case Regex.run(~r/^thf\(\s*[^,]+,\s*\w+\s*,(.*)\)\s*\.$/s, line, capture: :all_but_first) do
+        [formula] -> String.trim(formula)
+        nil -> line
+      end
+    end)
+    |> Enum.uniq()
+  end
+
+  # Lemmas are lowered with the problem (invalid ones dropped) and proved as cuts;
+  # the reported proof is the final refutation, the lemma proofs are listed as comments.
+  defp prove_with_lemmas(lowered, lemmas, problem, config, t0) do
+    lowered =
+      case Lemmas.lower_valid(problem, lemmas,
+             tptp_root: config.tptp_root,
+             embedding_params: config.embedding_params,
+             default_types: config.default_types
+           ) do
+        {:ok, with_lemmas, _rejected} -> with_lemmas
+        {:error, _} -> lowered
+      end
+
+    elapsed = System.monotonic_time(:millisecond) - t0
+    budget = max(config.timeout_ms - elapsed - reserve_ms(config.timeout_ms), 100)
+
+    {result, lemma_results} =
+      Lemmas.prove(lowered,
+        timeout_ms: budget,
+        lemma_ms: config.lemma_ms,
+        prove: &Schedule.prove_lowered(&1, Keyword.put(config.opts, :timeout_ms, &2))
+      )
+
+    for {name, status, ms} <- lemma_results, do: IO.puts("% Lemma #{name}: #{status} (#{ms} ms)")
+    result
+  end
+
   defp drop_conjectures(lowered) do
     axioms = Enum.reject(lowered.axioms, fn {_name, role, _t} -> role == "negated_conjecture" end)
     %{lowered | conjectures: [], axioms: axioms}
@@ -414,6 +491,8 @@ defmodule Astraea.CLI do
 
     if strategy = winning_strategy(result),
       do: IO.puts("% Solved by strategy #{inspect(strategy)}")
+
+    if line = external_line(result, status), do: IO.puts(line)
 
     IO.puts("% Time passed: #{time}ms")
     IO.puts(Tstp.status_line(status, problem, "#{time} ms"))
@@ -448,6 +527,15 @@ defmodule Astraea.CLI do
   defp status({:resource_out, %{guided: :killed}}, _config), do: :user
   defp status(result, _config), do: Portfolio.szs_status(result)
 
+  # Which answers an external prover found, and whether Astraea re-proved them.
+  defp external_line({:proved, _steps, %{external_assist: assist}}, _status),
+    do: "% External refutation by #{assist.prover}, reconstructed (verified)"
+
+  defp external_line({:proved_external, stats}, status) when status != :gave_up,
+    do: "% External refutation by #{stats[:prover]}, not reconstructed (unverified)"
+
+  defp external_line(_result, _status), do: nil
+
   defp winning_strategy({:proved, _steps, stats}), do: stats[:winning_strategy]
 
   defp winning_strategy({tag, stats}) when is_map(stats) and tag != :error,
@@ -460,7 +548,7 @@ defmodule Astraea.CLI do
   # ---------------------------------------------------------------------------
 
   defp config(params) do
-    with {:ok, timeout_s} <- int(params, "t", @default_timeout_s),
+    with {:ok, timeout_s} <- seconds(params, "t", @default_timeout_s),
          {:ok, cores} <- int(params, "n", System.schedulers_online()),
          {:ok, interval} <- int(params, "atp-call-interval", nil),
          {:ok, max_jobs} <- int(params, "atp-max-jobs", nil),
@@ -469,14 +557,16 @@ defmodule Astraea.CLI do
          {:ok, overrides} <- relevance_filter(params, overrides),
          {:ok, encoding} <- encoding(params),
          {:ok, embedding_params} <- embedding_params(params),
-         {:ok, strategies} <- strategies(params) do
+         {:ok, strategies} <- strategies(params),
+         {:ok, lemma_ms} <- int(params, "lemma-ms", 1_000),
+         {:ok, atp_input} <- atp_input(params) do
       warn_ignored(params)
       if verbosity, do: Logger.configure(level: Map.get(@verbosity, min(verbosity, 6)))
       atps = atps(params, encoding)
       guided = Map.has_key?(params, "guided")
 
       # Like Leo-III, guided runs ignore the time limit.
-      timeout_ms = if timeout_s == 0 or guided, do: 86_400_000, else: timeout_s * 1_000
+      timeout_ms = if timeout_s == 0 or guided, do: 86_400_000, else: round(timeout_s * 1_000)
 
       # `NoAxiomFilter` wins over every selection (Leo-III `getBestFilterConfig`).
       overrides =
@@ -495,12 +585,14 @@ defmodule Astraea.CLI do
           strategy_overrides: overrides,
           tptp_root: tptp_root(),
           problem_path: params.problem,
-          trust_external: Map.has_key?(params, "trust-external")
+          trust_external: Map.has_key?(params, "trust-external"),
+          announce_unverified: true
         ]
         |> put_if(:schedule_strategies, strategies || seq_strategy(params, guided))
         |> put_if(:cooperate, if(atps != [], do: atps))
         |> put_if(:cooperate_interval, interval)
         |> put_if(:cooperate_max_jobs, max_jobs)
+        |> put_if(:cooperate_input, atp_input)
         |> put_if(:external, if(atps != [] and Map.has_key?(params, "atp-race"), do: atps))
 
       {:ok,
@@ -513,6 +605,11 @@ defmodule Astraea.CLI do
          print_signature: Map.has_key?(params, "print-signature"),
          print_clauses: Map.has_key?(params, "print-clauses"),
          debug: Map.has_key?(params, "DEBUG"),
+         lemma_file: params |> Map.get("lemmas", []) |> List.first(),
+         lemma_cmd:
+           params |> Map.get("lemma-cmd", []) |> List.first() ||
+             System.get_env("ASTRAEA_LEMMA_CMD"),
+         lemma_ms: lemma_ms,
          embedding_params: embedding_params,
          default_types: not Map.has_key?(params, "no-default-types"),
          tptp_root: Keyword.fetch!(opts, :tptp_root)
@@ -538,6 +635,24 @@ defmodule Astraea.CLI do
 
       [] ->
         {:error, :usage_error, "Option -#{key} expects a value"}
+    end
+  end
+
+  # Like `int/3`, but also accepts fractional seconds (`-t 2.5`), so benchmark
+  # harnesses can give Astraea the same budget as the other provers.
+  defp seconds(params, key, default) do
+    case Map.get(params, key) do
+      [value | _] ->
+        case Float.parse(value) do
+          {s, ""} when s >= 0 ->
+            {:ok, s}
+
+          _ ->
+            {:error, :usage_error, "Option -#{key} expects a non-negative number, got #{value}"}
+        end
+
+      _ ->
+        int(params, key, default)
     end
   end
 
@@ -709,6 +824,22 @@ defmodule Astraea.CLI do
     end
   end
 
+  defp atp_input(params) do
+    case Map.get(params, "atp-input") do
+      nil ->
+        {:ok, nil}
+
+      ["formulas" | _] ->
+        {:ok, :formulas}
+
+      ["clauses" | _] ->
+        {:ok, :clauses}
+
+      [other | _] ->
+        {:error, :usage_error, "Option --atp-input expects formulas or clauses, got #{other}"}
+    end
+  end
+
   # `--atp name=call` (or `-a`), with `--atp-timeout name=N` (`-e`) and
   # `--atp-args name="args"` (`-x`), as in Leo-III's `Configuration.ATPS`.
   defp atps(params, encoding) do
@@ -771,7 +902,7 @@ defmodule Astraea.CLI do
          strategy usage help relevancefiltering passmark aging relevance-passmark relevance-aging
          lambda-elim seq scheduled print-signature print-clauses cnf xType xLocal
          embedding-param guided noOrdCheck1 noOrdCheck2 noOrdCheck3 no-default-types DEBUG
-         atpdebug) ++
+         atpdebug atp-input lemmas lemma-cmd lemma-ms) ++
         @modes ++ Map.keys(@strategy_flags)
 
     for key <- Map.keys(params), is_binary(key), key not in known do

@@ -298,6 +298,9 @@ defmodule Astraea.External.FolEncoding do
   Encodes `clauses` into a first-order `Problem`. Options:
     * `:encoding` - see the moduledoc (default `default/0`)
     * `:role` - formula role for every clause (default `"axiom"`)
+    * `:roles` - formula role per clause, overriding `:role` (e.g.
+      `"negated_conjecture"` for the clauses of the conjecture, which E's
+      automatic mode uses to pick its strategy)
     * `:name_prefix` - prefix for clause formula names (default `"c"`)
 
   The `:types` dimension is not applied here (guards are added when printing FOF,
@@ -307,6 +310,7 @@ defmodule Astraea.External.FolEncoding do
   def encode(%Arena{} = arena, clauses, opts \\ []) do
     enc = normalize!(Keyword.get(opts, :encoding))
     role = Keyword.get(opts, :role, "axiom")
+    roles = Keyword.get(opts, :roles) || List.duplicate(role, length(clauses))
     prefix = Keyword.get(opts, :name_prefix, "c")
     st = LE.new(arena, enc)
 
@@ -334,7 +338,7 @@ defmodule Astraea.External.FolEncoding do
     {aux_fos, es} = Enum.map_reduce(aux, es, &emit_formula(&2, &1))
 
     formulas =
-      Enum.with_index(clause_fos, fn f, i ->
+      Enum.with_index(Enum.zip(clause_fos, roles), fn {f, role}, i ->
         %{name: prefix <> to_string(i), role: role, formula: f}
       end) ++
         Enum.with_index(aux_fos, fn f, k -> %{name: "d#{k}", role: "axiom", formula: f} end)

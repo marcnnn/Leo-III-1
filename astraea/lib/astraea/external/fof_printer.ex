@@ -17,7 +17,7 @@ defmodule Astraea.External.FofPrinter do
   Renders `clauses` as a FOF problem. Options:
     * `:encoding` - first-order encoding; when it does not set `:types`, it is
       `:mono_guards_light`. `types: :mono_native` is rejected.
-    * `:role`, `:name_prefix` - as for `Astraea.External.TffPrinter.problem/3`
+    * `:role`, `:roles`, `:name_prefix` - as for `Astraea.External.TffPrinter.problem/3`
 
   Raises `ArgumentError` on invalid encodings.
   """

@@ -29,6 +29,7 @@ defmodule Astraea.External.TffPrinter do
     * `:encoding` - first-order encoding (default `Astraea.External.FolEncoding.default/0`);
       its `:types` must be `:mono_native` (use `Astraea.External.FofPrinter` for guards)
     * `:role` - formula role for every clause (default `"axiom"`)
+    * `:roles` - formula role per clause, overriding `:role`
     * `:name_prefix` - prefix for clause formula names (default `"c"`)
 
   Raises `ArgumentError` on invalid encodings.

@@ -77,8 +77,12 @@ defmodule Astraea.Session.DemodCache do
       true ->
         directions =
           case Arena.kbo_compare(arena, lhs, rhs) do
-            :gt -> [{lhs, rhs}]
-            :lt -> [{rhs, lhs}]
+            :gt ->
+              [{lhs, rhs}]
+
+            :lt ->
+              [{rhs, lhs}]
+
             :inc ->
               case {var?(arena, lhs), var?(arena, rhs)} do
                 {false, false} -> [{lhs, rhs}, {rhs, lhs}]
@@ -106,8 +110,10 @@ defmodule Astraea.Session.DemodCache do
 
   defp var?(arena, term_id) do
     case Arena.get_node(arena, term_id) do
-      {3, _, _, _, _} -> true  # @tag_fvar
-      {2, _, _, _, _} -> true  # @tag_bvar
+      # @tag_fvar
+      {3, _, _, _, _} -> true
+      # @tag_bvar
+      {2, _, _, _, _} -> true
       _ -> false
     end
   end

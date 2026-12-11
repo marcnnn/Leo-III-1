@@ -24,7 +24,8 @@ defmodule Astraea.Engine.CdclSat do
             reasons: %{},
             decision_level: 0,
             next_clause_id: 1,
-            num_vars: 0
+            num_vars: 0,
+            phases: %{}
 
   @type literal :: integer()
   @type variable :: pos_integer()
@@ -41,7 +42,8 @@ defmodule Astraea.Engine.CdclSat do
           reasons: %{variable() => clause_id() | nil},
           decision_level: non_neg_integer(),
           next_clause_id: pos_integer(),
-          num_vars: non_neg_integer()
+          num_vars: non_neg_integer(),
+          phases: %{variable() => boolean()}
         }
 
   @doc """
@@ -93,6 +95,7 @@ defmodule Astraea.Engine.CdclSat do
         max_v = Enum.reduce(norm_lits, solver.num_vars, fn l, m -> max(m, abs(l)) end)
 
         [w1, w2 | _] = norm_lits
+
         watches =
           solver.watches
           |> Map.update(w1, [cid], &[cid | &1])
@@ -106,7 +109,11 @@ defmodule Astraea.Engine.CdclSat do
             num_vars: max_v
         }
 
-        {:ok, solver}
+        # The clause may already be unit or false under the level-0 assignment.
+        case propagate(solver) do
+          {:ok, solver} -> {:ok, solver}
+          {:conflict, _, solver} -> {:unsat, solver}
+        end
     end
   end
 
@@ -133,10 +140,14 @@ defmodule Astraea.Engine.CdclSat do
   end
 
   @doc """
-  Solves the formula without assumptions.
+  Solves the formula without assumptions. Decisions follow `phases` (a model to stay
+  close to), then the phases of the last model found, and are `false` otherwise, so
+  models make few variables true and change little between calls.
   """
-  @spec solve(t()) :: {:sat, model(), t()} | {:unsat, t()}
-  def solve(%__MODULE__{} = solver) do
+  @spec solve(t(), model()) :: {:sat, model(), t()} | {:unsat, t()}
+  def solve(%__MODULE__{} = solver, phases \\ %{}) do
+    solver = %{solver | phases: Map.merge(solver.phases, phases)}
+
     case solve_under_assumptions(solver, []) do
       {:sat, model, solver} -> {:sat, model, solver}
       {:unsat, _core, solver} -> {:unsat, solver}
@@ -219,9 +230,11 @@ defmodule Astraea.Engine.CdclSat do
             cid = solver.next_clause_id
 
             [asserting_lit | _] = learned_clause
+
             watches =
               if length(learned_clause) >= 2 do
                 [w1, w2 | _] = learned_clause
+
                 solver.watches
                 |> Map.update(w1, [cid], &[cid | &1])
                 |> Map.update(w2, [cid], &[cid | &1])
@@ -250,7 +263,7 @@ defmodule Astraea.Engine.CdclSat do
         case pick_branching_variable(solver) do
           nil ->
             model = extract_model(solver)
-            {:sat, model, solver}
+            {:sat, model, %{solver | phases: model}}
 
           next_lit ->
             solver = %{solver | decision_level: solver.decision_level + 1}
@@ -360,6 +373,7 @@ defmodule Astraea.Engine.CdclSat do
     solver =
       Enum.reduce(keep_trail, solver, fn lit, s ->
         var = abs(lit)
+
         %{
           s
           | values: Map.delete(s.values, var),
@@ -442,9 +456,13 @@ defmodule Astraea.Engine.CdclSat do
   # ---------------------------------------------------------------------------
 
   defp pick_branching_variable(solver) do
-    # Pick first unassigned variable
+    # First unassigned variable, in its saved phase
     1..max(solver.num_vars, 1)
     |> Enum.find(fn var -> not Map.has_key?(solver.values, var) end)
+    |> case do
+      nil -> nil
+      var -> if Map.get(solver.phases, var, false), do: var, else: -var
+    end
   end
 
   defp extract_model(solver) do

@@ -27,7 +27,7 @@ defmodule Astraea.Calculus.FuncSpec do
     grouped = detect_specs(arena, clause_item.lits)
 
     Enum.reduce(grouped, {arena, []}, fn {var_id, {_fvar_ty, param_types, res_ty, specs}},
-                                          {ar, acc} ->
+                                         {ar, acc} ->
       {ar, term} = synthesize(ar, param_types, res_ty, specs, choice_heads)
       {ar, [{var_id, term} | acc]}
     end)
@@ -38,7 +38,11 @@ defmodule Astraea.Calculus.FuncSpec do
   Returns a map of `var_id => {fvar_ty, param_types, res_ty, specs}`.
   """
   @spec detect_specs(Arena.t(), Enumerable.t()) ::
-          %{non_neg_integer() => {Arena.type_id(), [Arena.type_id()], Arena.type_id(), [{[Arena.term_id()], Arena.term_id()}]}}
+          %{
+            non_neg_integer() =>
+              {Arena.type_id(), [Arena.type_id()], Arena.type_id(),
+               [{[Arena.term_id()], Arena.term_id()}]}
+          }
   def detect_specs(%Arena{} = arena, lits) do
     specs_list =
       Enum.flat_map(lits, fn
@@ -69,7 +73,8 @@ defmodule Astraea.Calculus.FuncSpec do
         |> Enum.map(fn {_ty, args, other} -> {args, other} end)
         |> Enum.uniq()
 
-      if param_count > 0 and Enum.all?(specs, fn {args, _other} -> length(args) == param_count end) do
+      if param_count > 0 and
+           Enum.all?(specs, fn {args, _other} -> length(args) == param_count end) do
         Map.put(acc, var_id, {fvar_ty, param_types, res_ty, specs})
       else
         acc
@@ -124,7 +129,13 @@ defmodule Astraea.Calculus.FuncSpec do
   @doc """
   Synthesizes a choice term representing a function specification.
   """
-  @spec synthesize(Arena.t(), [Arena.type_id()], Arena.type_id(), [{[Arena.term_id()], Arena.term_id()}], [Arena.term_id()]) ::
+  @spec synthesize(
+          Arena.t(),
+          [Arena.type_id()],
+          Arena.type_id(),
+          [{[Arena.term_id()], Arena.term_id()}],
+          [Arena.term_id()]
+        ) ::
           {Arena.t(), Arena.term_id()}
   def synthesize(%Arena{} = arena, param_types, res_ty, specs, choice_heads \\ []) do
     param_count = length(param_types)

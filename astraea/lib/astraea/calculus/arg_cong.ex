@@ -24,7 +24,9 @@ defmodule Astraea.Calculus.ArgCong do
   that can be extended via Argument Congruence.
   Returns a list of `{eq_id, lhs, rhs, dom_ty}`.
   """
-  @spec candidates(Arena.t(), map()) :: [{Arena.term_id(), Arena.term_id(), Arena.term_id(), Arena.type_id()}]
+  @spec candidates(Arena.t(), map()) :: [
+          {Arena.term_id(), Arena.term_id(), Arena.term_id(), Arena.type_id()}
+        ]
   def candidates(%Arena{} = arena, clause_item) do
     Enum.flat_map(clause_item.lits, fn
       {:pos, eq_id} ->

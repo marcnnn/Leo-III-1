@@ -214,12 +214,14 @@ defmodule Astraea.External do
 
   @doc """
   Renders `clauses` as the problem text that `write_clause_problem/4` writes for
-  `prover`, honouring `:format` and `:encoding`.
+  `prover`, honouring `:format`, `:encoding` and `:roles` (one TPTP role per
+  clause, first-order formats only).
   """
   @spec clause_problem(prover(), Arena.t(), [ProofChecker.clause()], keyword()) ::
           {:ok, String.t()} | {:error, term()}
   def clause_problem(prover, %Arena{} = arena, clauses, opts \\ []) do
     requested = Keyword.get(opts, :encoding)
+    roles = Keyword.get(opts, :roles)
 
     with {:ok, spec} <- resolve_spec(prover),
          {:ok, encoding} <- FolEncoding.normalize(requested) do
@@ -228,12 +230,16 @@ defmodule Astraea.External do
           {:ok, ThfPrinter.problem(arena, clauses)}
 
         :fof ->
-          {:ok, FofPrinter.problem(arena, clauses, encoding: FofPrinter.encoding(requested))}
+          {:ok,
+           FofPrinter.problem(arena, clauses,
+             encoding: FofPrinter.encoding(requested),
+             roles: roles
+           )}
 
         :tff ->
           if encoding[:types] == :mono_native,
-            do: {:ok, TffPrinter.problem(arena, clauses, encoding: encoding)},
-            else: {:ok, FofPrinter.problem(arena, clauses, encoding: encoding)}
+            do: {:ok, TffPrinter.problem(arena, clauses, encoding: encoding, roles: roles)},
+            else: {:ok, FofPrinter.problem(arena, clauses, encoding: encoding, roles: roles)}
       end
     end
   end

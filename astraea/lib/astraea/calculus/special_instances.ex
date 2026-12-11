@@ -8,7 +8,9 @@ defmodule Astraea.Calculus.SpecialInstances do
   2. Identity functions X: T -> T:
      instantiate with ^ [z]: z.
   3. Choice operators X: (T -> $o) -> T:
-     instantiate with "$choice" of type (T -> $o) -> T (or registered choice operator).
+     instantiate with "$choice" of type (T -> $o) -> T (or registered choice operator)
+     and with ^ [P]: $choice @ (^ [x]: ~ (P @ x)), a witness of non-membership
+     (Leo-III `Enumeration.specialInstances`).
   """
 
   alias Astraea.Arena
@@ -90,7 +92,16 @@ defmodule Astraea.Calculus.SpecialInstances do
                   Arena.mk_const(arena, "$choice", ty_id)
                 end
 
-              {arena, [eps]}
+              # ^ [P: T > $o]: eps @ (^ [x: T]: ~ (P @ x))
+              {arena, p} = Arena.mk_bvar(arena, 1, pred_ty)
+              {arena, x} = Arena.mk_bvar(arena, 0, dom)
+              {arena, px} = Arena.mk_app(arena, p, x)
+              {arena, not_px} = Arena.mk_not(arena, px)
+              {arena, compl} = Arena.mk_lam(arena, dom, not_px)
+              {arena, eps_compl} = Arena.mk_app(arena, eps, compl)
+              {arena, neg_eps} = Arena.mk_lam(arena, pred_ty, eps_compl)
+
+              {arena, [eps, neg_eps]}
             else
               {arena, []}
             end

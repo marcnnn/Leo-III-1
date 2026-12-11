@@ -36,6 +36,7 @@ defmodule Astraea.Prover do
   alias Astraea.{Arena, Clausifier, Evaluator, External, ProofChecker, TptpCorpus, TptpLower}
 
   alias Astraea.Engine.{
+    ClauseModel,
     Demodulator,
     DiscriminationTree,
     Fragment,
@@ -81,6 +82,19 @@ defmodule Astraea.Prover do
   # Rewrite steps per clause simplification; KBO-decreasing rewriting terminates,
   # this only bounds the cost of long chains.
   @max_rewrites 64
+
+  # Default `:max_input_weight`, see `drop_oversized/2`.
+  @max_input_weight 20_000
+
+  # Guessing rules a clause descends from (`inherit_guess/3`), bits of `:guess`;
+  # `@guess_prim_subst` also covers the reflexivity instances of
+  # `try_ho_pred_instantiation/2`.
+  @guess_prim_subst 1
+  @guess_choice 2
+  @guess_special 4
+  @guess_func_spec 8
+  @guess_domain 16
+  @guess_inverse 32
 
   # Node tags (u8) matching `Astraea.Arena`
   @tag_const 1
@@ -145,6 +159,8 @@ defmodule Astraea.Prover do
             coop_max_clauses: 400,
             coop_last_dispatch: 0,
             coop_inflight: %{},
+            coop_input: [],
+            coop_formulas: [],
             coop_log: [],
             unification_cutoffs: 0,
             fp_index: nil,
@@ -156,13 +172,28 @@ defmodule Astraea.Prover do
             sat_clauses: %{},
             next_sat_var: 1,
             avatar_splits: 0,
+            avatar_unchecked: false,
+            avatar_model: true,
+            avatar_branch: :first,
+            sat_model: %{},
+            sat_dirty: false,
+            avatar_models: 0,
+            locked: %{},
             sos: false,
             sos_ids: MapSet.new(),
+            goal_ids: nil,
             domains: %{},
             domain_instances: 0,
             inverses: %{},
             despaired: false,
-            guided: nil
+            guided: nil,
+            clause_features: false,
+            conj_syms: MapSet.new(),
+            trace: nil,
+            levels: nil,
+            guesses: nil,
+            guess_ctx: 0,
+            demod_dead: {-1, MapSet.new()}
 
   @type result ::
           {:proved, [ProofChecker.step()], map()}
@@ -212,40 +243,132 @@ defmodule Astraea.Prover do
       |> Keyword.put(:sine_filtered, info.axioms_dropped > 0)
       |> Keyword.put(:input_incomplete, input_incomplete(lowered, info))
 
-    {arena, opts} =
-      if Keyword.get(opts, :sos, false) and not Keyword.has_key?(opts, :sos_clauses),
-        do: sos_clauses(lowered, arena, clauses, clausify_opts, opts),
-        else: {arena, opts}
+    opts =
+      if (Keyword.get(opts, :sos, false) or goal_tracking?(opts)) and
+           not Keyword.has_key?(opts, :sos_clauses),
+         do: sos_clauses(clauses, info, opts),
+         else: opts
+
+    opts =
+      if Keyword.get(opts, :cooperate, []) != [] and
+           Keyword.get(opts, :cooperate_input, :formulas) == :formulas,
+         do: Keyword.put_new(opts, :cooperate_formulas, Map.get(info, :formulas, [])),
+         else: opts
+
+    opts =
+      if level_weight(opts) > 0 and not Keyword.has_key?(opts, :clause_levels),
+        do: Keyword.put(opts, :clause_levels, clause_levels(clauses, info)),
+        else: opts
 
     prove_clauses(arena, clauses, opts)
   end
 
-  # Leo-III marks the negated conjecture as set of support (`PropSOS`). The
-  # clausifier does not report where a clause comes from, so the axioms are
-  # clausified again without conjectures and `negated_conjecture` formulas: every
-  # clause that is not a variant of one of those is a conjecture clause.
-  defp sos_clauses(%TptpLower{} = lowered, arena, clauses, clausify_opts, opts) do
-    axioms =
-      Enum.reject(lowered.axioms, fn {_name, role, _id} -> role == "negated_conjecture" end)
+  # A `:goal` priority in `:pick_ratio` prefers clauses derived from the negated
+  # conjecture, which are found like the set of support.
+  defp goal_queue?(opts), do: opts |> Keyword.get(:pick_ratio, []) |> Keyword.has_key?(:goal)
 
-    {arena, axiom_clauses} =
-      Clausifier.clausify(
-        %{lowered | arena: arena, axioms: axioms, conjectures: []},
-        Keyword.merge(clausify_opts, sine_limit: nil, relevance_filter: nil, sine: nil)
-      )
+  # The learned clause evaluation and its training traces use the goal mark too.
+  defp goal_tracking?(opts),
+    do: goal_queue?(opts) or clause_model(opts) != nil or Keyword.get(opts, :trace_given, false)
 
-    axiom_sigs = MapSet.new(axiom_clauses, &canonical_clause_sig(arena, &1))
+  # `:clause_model` is a model, `false` (none), or unset (`ASTRAEA_CLAUSE_MODEL`).
+  defp clause_model(opts) do
+    case Keyword.get(opts, :clause_model) do
+      nil -> ClauseModel.from_env()
+      false -> nil
+      model -> ClauseModel.check!(model)
+    end
+  end
+
+  # With a clause model the `:learned` priority leads the pick ratio, followed by
+  # the strategy's own priorities (`:learned_weight` picks per round, default 2 or
+  # `ASTRAEA_LEARNED_WEIGHT`).
+  defp passive_queue(opts) do
+    ratio = Keyword.get(opts, :pick_ratio, score: 3, age: 1)
+
+    ratio =
+      if Keyword.has_key?(opts, :clause_levels) and level_weight(opts) > 0,
+        do: [{:level, level_weight(opts)} | ratio],
+        else: ratio
+
+    case clause_model(opts) do
+      nil ->
+        PassiveQueue.new(ratio)
+
+      model ->
+        scorer = fn item ->
+          -ClauseModel.logit(model, ClauseModel.with_goal(item.ml, Map.get(item, :goal, false)))
+        end
+
+        weight =
+          Keyword.get_lazy(opts, :learned_weight, fn ->
+            String.to_integer(System.get_env("ASTRAEA_LEARNED_WEIGHT", "2"))
+          end)
+
+        PassiveQueue.new([{:learned, weight} | ratio], scorer)
+    end
+  end
+
+  # Premise levels (`Astraea.Clausifier`'s `info.clause_levels`, from the premise
+  # model's ranking) by input clause index.
+  defp clause_levels(clauses, info) do
+    levels = Map.get(info, :clause_levels, %{})
+
+    clauses
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {lits, i} ->
+      case Map.fetch(levels, lits) do
+        {:ok, level} -> [{i, level}]
+        :error -> []
+      end
+    end)
+    |> Map.new()
+  end
+
+  # Weight of the `:level` priority (Vampire's SInE-level split queue): clauses
+  # whose premises rank low come later. `:level_weight` or `ASTRAEA_LEVEL_WEIGHT`,
+  # default 0 (off).
+  defp level_weight(opts) do
+    Keyword.get_lazy(opts, :level_weight, fn ->
+      String.to_integer(System.get_env("ASTRAEA_LEVEL_WEIGHT", "0"))
+    end)
+  end
+
+  # Constant symbols of the negated-conjecture input clauses (only needed for
+  # clause features; oversized clauses are skipped as in `drop_oversized/2`).
+  defp conjecture_symbols(arena, clauses, opts) do
+    sos = opts |> Keyword.get(:sos_clauses, []) |> MapSet.new()
+    limit = Keyword.get(opts, :max_input_weight, @max_input_weight)
+
+    clauses
+    |> Enum.with_index()
+    |> Enum.filter(fn {lits, i} ->
+      MapSet.member?(sos, i) and not oversized_clause?(arena, lits, limit)
+    end)
+    |> Enum.reduce(MapSet.new(), fn {lits, _i}, acc ->
+      Enum.reduce(lits, acc, fn {_pol, id}, a -> ClauseModel.symbols(arena, id, a) end)
+    end)
+  end
+
+  # Leo-III marks the negated conjecture as set of support (`PropSOS`): the input
+  # clauses the clausifier derived from conjectures and `negated_conjecture`
+  # formulas (`info.goal_clauses`).
+  defp sos_clauses(clauses, info, opts) do
+    goal = Map.get(info, :goal_clauses, MapSet.new())
 
     sos =
       clauses
       |> Enum.with_index()
-      |> Enum.reject(fn {lits, _i} ->
-        MapSet.member?(axiom_sigs, canonical_clause_sig(arena, lits))
-      end)
+      |> Enum.filter(fn {lits, _i} -> MapSet.member?(goal, lits) end)
       |> MapSet.new(&elem(&1, 1))
 
-    {arena, Keyword.put(opts, :sos_clauses, sos)}
+    Keyword.put(opts, :sos_clauses, sos)
   end
+
+  defp oversized_clause?(_arena, _lits, :infinity), do: false
+
+  defp oversized_clause?(arena, lits, limit),
+    do: Enum.any?(lits, fn {_pol, id} -> Arena.tree_size_exceeds?(arena, id, limit) end)
 
   # Fragments whose clause sets are faithful in both directions, so that a model of
   # the clauses is a model of the problem (`$ite`/`$let` are definitional extensions
@@ -267,6 +390,7 @@ defmodule Astraea.Prover do
   # `Clausifier.clausify_with_info/2` options read from the prover options.
   @clausify_keys [
     :inline_bridges,
+    :unfold,
     :renaming,
     :renaming_threshold,
     :leibniz_eq,
@@ -289,6 +413,14 @@ defmodule Astraea.Prover do
     * `:pick_ratio` - passive selection schedule, `{priority, weight}` pairs over
       `:score`, `:age`, `:weight`, `:depth` (default `[score: 3, age: 1]`)
     * `:backward_subsumption`, `:demodulation` - redundancy elimination (default `true`)
+    * `:avatar` - AVATAR splitting of unguarded clauses into variable-disjoint
+      components (default `false`)
+    * `:avatar_model` - with `:avatar`, only clauses whose guards hold in the
+      current SAT model take part in the search; the others wait in `locked`
+      until a model enables them. `false` keeps every component active
+      (default `true`)
+    * `:avatar_branch` - the component of a new split the model activates:
+      `:first`, `:last` or `{:random, seed}` (default `:first`)
     * `:index_backend` - `Astraea.Engine.FVIndex` backend (default `:auto`)
   Limits, all `:infinity` by default; a clause dropped by `:max_clause_lits` or
   `:max_clause_weight` counts as discarded and makes the run incomplete
@@ -303,10 +435,20 @@ defmodule Astraea.Prover do
     * `:cooperate_interval` - iterations between external calls (default 40)
     * `:cooperate_max_jobs` - calls per external prover running at once (Leo-III
       `--atp-max-jobs`, default 1)
-    * `:cooperate_max_clauses` - clauses per call: all active and unit clauses, then
-      the best-scored passive ones (default 400)
+    * `:cooperate_max_clauses` - clauses per call: all input, active and unit
+      clauses, then the best-scored passive ones up to this many (default 400)
+    * `:cooperate_input` - what stands for the input in every call: `:formulas`
+      (default; the preprocessed formulas before the CNF, from `prove_lowered/2`,
+      which the external prover clausifies itself, as Leo-III's `initialProblem`)
+      or `:clauses` (the input clauses). With `:formulas` the negated conjecture
+      has the TPTP role `negated_conjecture`
+    * `:cooperate_formulas` - `[{clause, role, cnf}]`, the formulas for `:formulas`
+      with their input clauses (set by `prove_lowered/2`; without them the input
+      clauses are sent)
     * `:trust_external` - return `{:proved_external, stats}` when an external
       refutation cannot be reconstructed (default `false`)
+    * `:announce_unverified` - print a `% Unverified external refutation: ...`
+      line when such a refutation is dropped (default `false`)
     * `:seed` - `%{steps:, ids:, next_step_id:, next_fvar_id:}`: the input clauses
       were already derived as steps `ids` of `steps`, so they are not registered as
       axioms and a refutation includes their derivations
@@ -359,8 +501,17 @@ defmodule Astraea.Prover do
       fp_index: new_fingerprints(opts),
       arith: arithmetic?(arena),
       higher_order: not Fragment.first_order?(arena, input_clauses),
-      passive: PassiveQueue.new(Keyword.get(opts, :pick_ratio, score: 3, age: 1)),
+      passive: passive_queue(opts),
       passive_index: FVIndex.new(index_opts),
+      clause_features: clause_model(opts) != nil or Keyword.get(opts, :trace_given, false),
+      conj_syms:
+        if(clause_model(opts) != nil or Keyword.get(opts, :trace_given, false),
+          do: conjecture_symbols(arena, input_clauses, opts),
+          else: MapSet.new()
+        ),
+      trace: if(Keyword.get(opts, :trace_given, false), do: %{samples: [], alias: %{}}),
+      levels: if(Keyword.has_key?(opts, :clause_levels), do: %{}),
+      guesses: if(clause_model(opts) != nil or Keyword.get(opts, :trace_given, false), do: %{}),
       max_iterations: Keyword.get(opts, :max_iterations, :infinity),
       max_clause_lits: Keyword.get(opts, :max_clause_lits, :infinity),
       max_clause_weight: Keyword.get(opts, :max_clause_weight, :infinity),
@@ -380,6 +531,8 @@ defmodule Astraea.Prover do
       coop_max_jobs: Keyword.get(opts, :cooperate_max_jobs, 1),
       coop_max_clauses: Keyword.get(opts, :cooperate_max_clauses, 400),
       avatar: Keyword.get(opts, :avatar, false),
+      avatar_model: Keyword.get(opts, :avatar_model, true),
+      avatar_branch: Keyword.get(opts, :avatar_branch, :first),
       sat_solver: if(Keyword.get(opts, :avatar, false), do: CdclSat.new(), else: nil),
       guided:
         if(Keyword.get(opts, :guided, false),
@@ -388,7 +541,8 @@ defmodule Astraea.Prover do
         ),
       sos:
         Keyword.get(opts, :sos, false) and
-          MapSet.size(Keyword.get(opts, :sos_clauses, MapSet.new())) > 0
+          MapSet.size(Keyword.get(opts, :sos_clauses, MapSet.new())) > 0,
+      goal_ids: if(goal_tracking?(opts), do: MapSet.new())
     }
 
     {state, seed_ids} =
@@ -499,10 +653,10 @@ defmodule Astraea.Prover do
     # seeded clauses keep the ids of their existing derivations instead.
     entries = if seed_ids, do: Enum.zip(clauses, seed_ids), else: Enum.map(clauses, &{&1, nil})
     sos_input = state.opts |> Keyword.get(:sos_clauses, []) |> MapSet.new()
+    {entries, state} = drop_oversized(state, Enum.with_index(entries))
 
     {state, axiom_items} =
       entries
-      |> Enum.with_index()
       |> Enum.reduce({state, []}, fn {{clause, seed_id}, index}, {st, acc} ->
         {st, c_item} =
           case seed_id do
@@ -510,10 +664,18 @@ defmodule Astraea.Prover do
             id -> {st, clause_item(st, id, clause, 0)}
           end
 
+        {st, c_item} = put_input_level(st, c_item, index)
+
         st =
           if st.sos and MapSet.member?(sos_input, index),
             do: %{st | sos_ids: MapSet.put(st.sos_ids, c_item.id)},
             else: st
+
+        {st, c_item} =
+          if st.goal_ids && MapSet.member?(sos_input, index),
+            do:
+              {%{st | goal_ids: MapSet.put(st.goal_ids, c_item.id)}, Map.put(c_item, :goal, true)},
+            else: {st, c_item}
 
         st = detect_domain_constraint(st, c_item)
 
@@ -535,6 +697,7 @@ defmodule Astraea.Prover do
       end)
 
     axiom_items = Enum.reverse(axiom_items)
+    state = if state.cooperate != [], do: coop_init(state, axiom_items), else: state
 
     # Leo-III preprocessing lemmas (`detectInjectivity`, `detectAC` + `acSimp`),
     # derived by kernel steps from the input clauses.
@@ -573,6 +736,24 @@ defmodule Astraea.Prover do
     end)
   end
 
+  # Input clauses larger than `:max_input_weight` (tree size, default 20_000) stay
+  # out of the search. Beta-normal forms of Church numerals reach tens of millions
+  # of nodes; the arena shares them, but feature vectors, signatures and KBO walk
+  # the tree, so one such clause outlasts any deadline. Dropping input is sound but
+  # makes the run incomplete.
+  defp drop_oversized(%__MODULE__{} = state, indexed_entries) do
+    limit = Keyword.get(state.opts, :max_input_weight, @max_input_weight)
+
+    {kept, dropped} =
+      Enum.split_with(indexed_entries, fn {{clause, _seed}, _i} ->
+        not oversized_clause?(state.arena, clause, limit)
+      end)
+
+    if dropped == [],
+      do: {kept, state},
+      else: {kept, %{state | input_incomplete: [:oversized_input | state.input_incomplete]}}
+  end
+
   defp saturation_loop(%__MODULE__{refuted: empty_id} = state) when empty_id != nil do
     finish(state, finalize_proof(state, empty_id))
   end
@@ -583,7 +764,7 @@ defmodule Astraea.Prover do
   end
 
   defp saturation_loop(%__MODULE__{} = state) do
-    {action, state} = interact(state)
+    {action, state} = state |> sync_model() |> interact()
 
     cond do
       action == :kill ->
@@ -592,14 +773,16 @@ defmodule Astraea.Prover do
       not is_nil(state.refuted) ->
         finish(state, finalize_proof(state, state.refuted))
 
+      # Before the saturation test: past the deadline, inference generation and
+      # enqueueing stop early, which can leave the passive set empty.
+      past_deadline?(state) ->
+        finish(state, {:resource_out, stats(state)})
+
       PassiveQueue.empty?(state.passive) ->
         despair(state, :saturated)
 
       reductions_exceeded?(state) ->
         despair(state, :resource_out)
-
-      is_nil(state.guided) and System.monotonic_time(:millisecond) >= state.deadline_ms ->
-        finish(state, {:resource_out, stats(state)})
 
       true ->
         state = exchange_lemmas(state)
@@ -650,6 +833,8 @@ defmodule Astraea.Prover do
         iterations: state.iterations + 1
     }
 
+    state = trace_given(state, given)
+    selected_id = given.id
     {state, given} = condense_clause(state, given)
 
     case simplify(state, given) do
@@ -660,6 +845,8 @@ defmodule Astraea.Prover do
         saturation_loop(state)
 
       {:ok, state, given} ->
+        state = trace_alias(state, given.id, selected_id)
+
         cond do
           tautology_clause?(state.arena, given.lits) ->
             saturation_loop(state)
@@ -892,10 +1079,14 @@ defmodule Astraea.Prover do
 
   defp maybe_avatar_split(%__MODULE__{avatar: false} = state, item), do: {state, [item]}
 
+  # Only unguarded clauses split: the split clause of `C <- [A]` would need the
+  # literal `~[A]`, which neither the SAT clause nor the kernel's `:avatar_split`
+  # (components of `C | ~[A]`) provides.
   defp maybe_avatar_split(%__MODULE__{avatar: true} = state, item) do
     num_lits = MapSet.size(item.lits)
 
-    if num_lits >= 2 and num_lits <= 8 and Avatar.splittable?(state.arena, item.lits) do
+    if MapSet.size(item.guards) == 0 and num_lits >= 2 and num_lits <= 8 and
+         Avatar.splittable?(state.arena, item.lits) do
       comps = Avatar.components(state.arena, item.lits)
 
       if length(comps) >= 2 do
@@ -948,9 +1139,12 @@ defmodule Astraea.Prover do
         avatar_splits: state.avatar_splits + 1
     }
 
-    # 3. Add split clause to SAT solver
-    {:ok, sat_solver} = CdclSat.add_clause(state.sat_solver, sat_vars)
-    state = %{state | sat_solver: sat_solver}
+    # 3. Add split clause to SAT solver; it is false if every component was refuted
+    state =
+      case CdclSat.add_clause(state.sat_solver, sat_vars) do
+        {:ok, sat_solver} -> extend_model(%{state | sat_solver: sat_solver}, sat_vars)
+        {:unsat, sat_solver} -> sat_refuted(%{state | sat_solver: sat_solver})
+      end
 
     # 4. For each component, record {:avatar_comp, ...} and create guarded clause_item
     {comp_items, state} =
@@ -981,20 +1175,145 @@ defmodule Astraea.Prover do
 
       case CdclSat.add_clause(state.sat_solver, conflict_vars) do
         {:unsat, sat_solver} ->
-          state = %{state | sat_solver: sat_solver}
-
-          case reconstruct_avatar_refutation(state) do
-            {:ok, state, final_empty_id} ->
-              {:proved, %{state | refuted: final_empty_id}, final_empty_id}
-
-            :error ->
-              {:cont, state, []}
+          case sat_refuted(%{state | sat_solver: sat_solver}) do
+            %{refuted: nil} = state -> {:cont, state, []}
+            state -> {:proved, state, state.refuted}
           end
 
+        # The guards hold in the current model, so the conflict clause is false in it
         {:ok, sat_solver} ->
-          {:cont, %{state | sat_solver: sat_solver}, []}
+          {:cont, %{state | sat_solver: sat_solver, sat_dirty: true}, []}
       end
     end
+  end
+
+  # The SAT clauses became unsatisfiable: certify the refutation, or else mark the
+  # search incomplete, since level-0 values of an unsatisfiable solver mean nothing.
+  defp sat_refuted(%__MODULE__{} = state) do
+    case reconstruct_avatar_refutation(state) do
+      {:ok, state, final_empty_id} -> %{state | refuted: final_empty_id}
+      :error -> unlock_all(%{state | avatar_unchecked: true})
+    end
+  end
+
+  # A clause takes part in the search when all its guards hold in the current model.
+  defp enabled?(%__MODULE__{avatar: true, avatar_model: true} = state, item),
+    do: Enum.all?(item.guards, &Map.get(state.sat_model, &1, false))
+
+  defp enabled?(%__MODULE__{}, _item), do: true
+
+  # Extends the model to the new split clause `[C1] | ... | [Ck]` without a SAT call:
+  # new variables keep a value forced at level 0, the first free one becomes true
+  # if the clause is not yet satisfied, the others false. Only a split over known
+  # variables that are all false needs a new model.
+  defp extend_model(%__MODULE__{avatar_model: false} = state, _vars), do: state
+
+  defp extend_model(%__MODULE__{sat_model: model, sat_solver: solver} = state, vars) do
+    new = vars |> Enum.reject(&Map.has_key?(model, &1)) |> branch_order(state.avatar_branch)
+    satisfied? = Enum.any?(vars, &(Map.get(model, &1) || Map.get(solver.values, &1) == 1))
+
+    {model, _} =
+      Enum.reduce(new, {model, satisfied?}, fn var, {m, sat?} ->
+        val =
+          case Map.get(solver.values, var) do
+            1 -> true
+            -1 -> false
+            nil -> not sat?
+          end
+
+        {Map.put(m, var, val), sat? or val}
+      end)
+
+    %{state | sat_model: model, sat_dirty: state.sat_dirty or not Enum.any?(vars, &model[&1])}
+  end
+
+  # Which component of a new split the model activates (`:avatar_branch`), so that
+  # portfolio workers can follow different models of the same split clauses.
+  defp branch_order(vars, :first), do: vars
+  defp branch_order(vars, :last), do: Enum.reverse(vars)
+  defp branch_order(vars, {:random, seed}), do: Enum.sort_by(vars, &:erlang.phash2({seed, &1}))
+
+  # After a conflict (or a split that is false in the model) the solver picks a new
+  # model close to the old one, and clauses move between the search and `locked`.
+  defp sync_model(%__MODULE__{avatar_model: true, sat_dirty: true} = state) do
+    state = %{state | sat_dirty: false}
+
+    case CdclSat.solve(state.sat_solver, state.sat_model) do
+      {:sat, model, solver} ->
+        apply_model(%{state | sat_solver: solver, avatar_models: state.avatar_models + 1}, model)
+
+      {:unsat, solver} ->
+        sat_refuted(%{state | sat_solver: solver})
+    end
+  end
+
+  # Without a model, conflicts only surface by propagation; before a saturation
+  # can count as a model, a full SAT call checks the split and conflict clauses.
+  defp sync_model(%__MODULE__{avatar: true, avatar_model: false, sat_dirty: true} = state) do
+    if PassiveQueue.empty?(state.passive) do
+      state = %{state | sat_dirty: false}
+
+      case CdclSat.solve(state.sat_solver) do
+        {:sat, _model, solver} -> %{state | sat_solver: solver}
+        {:unsat, solver} -> sat_refuted(%{state | sat_solver: solver})
+      end
+    else
+      state
+    end
+  end
+
+  defp sync_model(%__MODULE__{} = state), do: state
+
+  defp apply_model(%__MODULE__{} = state, model) do
+    changed = for {var, val} <- model, Map.get(state.sat_model, var) != val, do: var
+    changed = MapSet.new(changed)
+    state = %{state | sat_model: model}
+
+    disabled? = fn item ->
+      not MapSet.disjoint?(item.guards, changed) and not enabled?(state, item)
+    end
+
+    off_active = Enum.filter(state.active, disabled?)
+    off_passive = state.passive |> PassiveQueue.to_list() |> Enum.filter(disabled?)
+    off_passive_ids = Enum.map(off_passive, & &1.id)
+
+    {on, still_locked} =
+      state.locked
+      |> Map.values()
+      |> Enum.reject(&guards_falsified?(state.sat_solver, &1.guards))
+      |> Enum.split_with(&enabled?(state, &1))
+
+    state =
+      state
+      |> remove_active(Enum.map(off_active, & &1.id))
+      |> Map.merge(%{
+        passive: PassiveQueue.delete(state.passive, off_passive_ids),
+        passive_index: FVIndex.delete(state.passive_index, off_passive_ids),
+        locked: Map.new(still_locked ++ off_active ++ off_passive, &{&1.id, &1})
+      })
+
+    Enum.reduce(on, state, &requeue(&2, &1))
+  end
+
+  # Without a trustworthy model every component takes part in the search again.
+  defp unlock_all(%__MODULE__{} = state) do
+    state.locked
+    |> Map.values()
+    |> Enum.reduce(
+      %{state | avatar_model: false, sat_dirty: false, locked: %{}},
+      &requeue(&2, &1)
+    )
+  end
+
+  # Enabled clauses re-enter as unprocessed; their earlier inferences come back as
+  # duplicates that `enqueue_passive/2` drops.
+  defp requeue(%__MODULE__{} = state, item) do
+    %{
+      state
+      | passive: PassiveQueue.insert(state.passive, put_clause_features(state, item)),
+        passive_index:
+          FVIndex.insert(state.passive_index, item.id, Subsumption.subsumption_fv(item))
+    }
   end
 
   defp reconstruct_avatar_refutation(%__MODULE__{} = state) do
@@ -1061,12 +1380,22 @@ defmodule Astraea.Prover do
 
     {state, fresh} =
       Enum.reduce_while(items, {state, []}, fn item, {st, acc} ->
-        if st.refuted do
-          {:halt, {st, acc}}
-        else
-          if st.avatar and guards_falsified?(st.sat_solver, item.guards) do
+        cond do
+          st.refuted ->
+            {:halt, {st, acc}}
+
+          # Forward simplification of a large batch can outlast the deadline; the
+          # rest is discarded (the run ends next iteration, but is incomplete).
+          past_deadline?(st) ->
+            {:halt, {%{st | discarded_clauses: st.discarded_clauses + 1}, acc}}
+
+          st.avatar and guards_falsified?(st.sat_solver, item.guards) ->
             {:cont, {st, acc}}
-          else
+
+          not enabled?(st, item) ->
+            {:cont, {%{st | locked: Map.put(st.locked, item.id, item)}, acc}}
+
+          true ->
             {st, item} = arith_simplify(st, item)
             {st, item} = eval_simplify(st, item)
 
@@ -1109,7 +1438,6 @@ defmodule Astraea.Prover do
                           [item | acc]}}
                 end
             end
-          end
         end
       end)
 
@@ -1124,7 +1452,7 @@ defmodule Astraea.Prover do
       else
         %{
           st
-          | passive: PassiveQueue.insert(st.passive, item),
+          | passive: PassiveQueue.insert(st.passive, put_clause_features(st, item)),
             passive_index:
               FVIndex.insert(st.passive_index, item.id, Subsumption.subsumption_fv(item))
         }
@@ -1146,14 +1474,17 @@ defmodule Astraea.Prover do
 
   defp subsumed_by_any?(%__MODULE__{} = state, candidate_ids, item) do
     Enum.any?(candidate_ids, fn id ->
-      Subsumption.subsumes?(
-        state.arena,
-        Map.fetch!(state.active_by_id, id),
-        item,
-        subsumption(state)
-      )
+      subsumer = Map.fetch!(state.active_by_id, id)
+
+      guards_within?(subsumer, item) and
+        Subsumption.subsumes?(state.arena, subsumer, item, subsumption(state))
     end)
   end
+
+  # A simplifying premise may only delete or replace a clause that holds under at
+  # least its AVATAR guards: once the premise's guards are refuted, the clause
+  # would be lost and a saturation could wrongly count as complete.
+  defp guards_within?(premise, target), do: MapSet.subset?(premise.guards, target.guards)
 
   # Leo-III `SubsumptionControl.testBackwardSubsumptionFVI`, on both clause sets.
   defp backward_subsume(%__MODULE__{backward_subsumption: false} = state, _given), do: state
@@ -1163,17 +1494,15 @@ defmodule Astraea.Prover do
 
     active_ids =
       for id <- FVIndex.subsumed(state.active_index, fv),
-          Subsumption.subsumes?(
-            state.arena,
-            given,
-            Map.fetch!(state.active_by_id, id),
-            subsumption(state)
-          ),
+          item = Map.fetch!(state.active_by_id, id),
+          guards_within?(given, item),
+          Subsumption.subsumes?(state.arena, given, item, subsumption(state)),
           do: id
 
     passive_ids =
       for id <- FVIndex.subsumed(state.passive_index, fv),
           item = state.passive.items[id],
+          guards_within?(given, item),
           Subsumption.subsumes?(state.arena, given, item, subsumption(state)),
           do: id
 
@@ -1203,18 +1532,46 @@ defmodule Astraea.Prover do
   # Rewrites `item` with the rules in `rules` (default: all) until no redex is left
   # or `fuel` steps were taken. Each step is a `:subst` instance of the unit
   # equation followed by a `:paramod` replacing the redex in one literal.
+  # With the state's own rule index, subterms that no rule rewrites are remembered
+  # (`Demodulator.find_redex/4`) until a rule is added: the arena shares subterms,
+  # so the clauses of one given clause's inferences repeat most of them.
+  @max_dead_terms 200_000
+
+  defp find_redex(%__MODULE__{} = state, nil, item) do
+    version = state.rules.next
+
+    dead =
+      case state.demod_dead do
+        {^version, dead} when map_size(dead.map) < @max_dead_terms -> dead
+        _ -> MapSet.new()
+      end
+
+    case Demodulator.find_redex(state.arena, state.rules, item, dead) do
+      {:none, arena, dead} ->
+        {:none, %{state | arena: arena, demod_dead: {version, dead}}}
+
+      {:ok, arena, redex, dead} ->
+        {:ok, %{state | arena: arena, demod_dead: {version, dead}}, redex}
+    end
+  end
+
+  defp find_redex(%__MODULE__{} = state, rules, item) do
+    case Demodulator.find_redex(state.arena, rules, item) do
+      {:none, arena} -> {:none, %{state | arena: arena}}
+      {:ok, arena, redex} -> {:ok, %{state | arena: arena}, redex}
+    end
+  end
+
   defp demodulate(state, item, fuel, rules \\ nil)
 
   defp demodulate(%__MODULE__{} = state, item, 0, _rules), do: {state, item, 0}
 
   defp demodulate(%__MODULE__{} = state, item, fuel, rules) do
-    case Demodulator.find_redex(state.arena, rules || state.rules, item) do
-      {:none, arena} ->
-        {%{state | arena: arena}, item, fuel}
+    case find_redex(state, rules, item) do
+      {:none, state} ->
+        {state, item, fuel}
 
-      {:ok, arena, redex} ->
-        state = %{state | arena: arena}
-
+      {:ok, state, redex} ->
         {state, rule_parent, eq_atom} =
           if redex.rule.eq != nil do
             {state, redex.rule.item, redex.rule.eq}
@@ -1398,6 +1755,7 @@ defmodule Astraea.Prover do
           [{unit_pol, unit_atom}] = MapSet.to_list(unit_c.lits)
 
           with true <- unit_c.id != clause_item.id,
+               true <- guards_within?(unit_c, clause_item),
                {:ok, subst} <- Arena.match_pattern(state.arena, unit_atom, target_atom),
                true <- Demodulator.idempotent?(state.arena, subst) do
             {pol, target_atom, unit_c, unit_pol, unit_atom, subst}
@@ -1470,11 +1828,14 @@ defmodule Astraea.Prover do
   #   :choice (true) - Hilbert choice instances
   #   :choice_flex (true) - instantiate applied choice-typed variables with choice operators
   #   :bool_hoist (true) - case split on formulas in argument positions (`Calculus.BoolHoist`)
-  #   :constraint_resolution (false) - resolve atoms that differ at function or Boolean
+  #   :constraint_resolution (true) - resolve atoms that differ at function or Boolean
   #     type, keeping the differences as negative equations (`Calculus.Disagreement`)
+  #   :constraint_flex (false) - constraint resolution also keeps applied-variable
+  #     differences as constraints (delayed unification)
   #   :ordered (false), :literal_selection (:none | :neg_max) - see `Calculus.Ordering`
   #   :fingerprints (true), :fingerprint_backend (:auto) - partner retrieval
   #   :paramod_flex (false) - also paramodulate into flex-headed subterms
+  #   :green_targets (false) - paramodulate only into green subterms
   #   :fluid_sup (false), :fluid_max (8) - FluidSup into applied variables (`Calculus.Fluid`)
   #   :induction (false) - goal instances of stated induction principles (`Calculus.Induction`)
   #   :flex_resolution (:ground | :all) - a flex-headed literal atom with arguments
@@ -1491,20 +1852,26 @@ defmodule Astraea.Prover do
            {:cont, state, items1} <- try_immediate_eq_resolution(state, given),
            {:cont, state, items2} <- try_factoring(state, given),
            {:cont, state, items2b} <- try_eq_fact(state, given),
-           {:cont, state, items3} <- try_ho_pred_instantiation(state, given),
+           {:cont, state, items3} <-
+             guessing(state, @guess_prim_subst, &try_ho_pred_instantiation(&1, given)),
            {:cont, state, items4} <- try_binary_resolution(state, given),
            {:cont, state, items5} <- try_superposition(state, given),
            {:cont, state, items5b} <- try_arg_cong(state, given),
-           {:cont, state, items6} <- try_prim_subst(state, given),
+           {:cont, state, items6} <-
+             guessing(state, @guess_prim_subst, &try_prim_subst(&1, given)),
            {:cont, state, items7} <- try_extensionality(state, given),
-           {:cont, state, items8} <- try_func_spec(state, given),
-           {:cont, state, items9} <- try_special_instances(state, given),
-           {:cont, state, items10} <- try_choice(state, given),
+           {:cont, state, items8} <- guessing(state, @guess_func_spec, &try_func_spec(&1, given)),
+           {:cont, state, items9} <-
+             guessing(state, @guess_special, &try_special_instances(&1, given)),
+           {:cont, state, items10} <- guessing(state, @guess_choice, &try_choice(&1, given)),
            {:cont, state, items11} <- try_induction(state, given),
-           {:cont, state, items12} <- try_domain_instances(state, given),
-           {:cont, state, items13} <- try_inverse_instances(state, given),
+           {:cont, state, items12} <-
+             guessing(state, @guess_domain, &try_domain_instances(&1, given)),
+           {:cont, state, items13} <-
+             guessing(state, @guess_inverse, &try_inverse_instances(&1, given)),
            {:cont, state, items14} <- try_bool_hoist(state, given),
-           {:cont, state, items15} <- try_constraint_resolution(state, given) do
+           {:cont, state, items15} <- try_constraint_resolution(state, given),
+           {:cont, state, items16} <- try_decompose_negative(state, given) do
         clausify_items(
           state,
           items0 ++
@@ -1524,7 +1891,8 @@ defmodule Astraea.Prover do
             items12 ++
             items13 ++
             items14 ++
-            items15
+            items15 ++
+            items16
         )
       end
     else
@@ -1547,14 +1915,25 @@ defmodule Astraea.Prover do
     do: %{state | unification_cutoffs: state.unification_cutoffs + n}
 
   # Threads `fun` over `enum`, collecting derived items until one call proves `$false`.
+  # Past the deadline it stops early: a single given clause can have thousands of
+  # inferences, and the loop only checks the deadline between given clauses.
   defp each_inference(%__MODULE__{} = state, enum, fun) do
     Enum.reduce_while(enum, {:cont, state, []}, fn x, {:cont, st, acc} ->
-      case fun.(st, x) do
-        {:proved, _, _} = proved -> {:halt, proved}
-        {:cont, st, items} -> {:cont, {:cont, st, items ++ acc}}
+      if past_deadline?(st) do
+        {:halt, {:cont, %{st | discarded_clauses: st.discarded_clauses + 1}, acc}}
+      else
+        case fun.(st, x) do
+          {:proved, _, _} = proved -> {:halt, proved}
+          {:cont, st, items} -> {:cont, {:cont, st, items ++ acc}}
+        end
       end
     end)
   end
+
+  defp past_deadline?(%__MODULE__{guided: nil, deadline_ms: deadline}) when is_integer(deadline),
+    do: System.monotonic_time(:millisecond) >= deadline
+
+  defp past_deadline?(_state), do: false
 
   # Pre-unifiers of `pairs` (`Calculus.Unify`), bounded by the strategy options.
   defp unifiers(%__MODULE__{} = state, pairs, opts \\ []) do
@@ -2177,12 +2556,37 @@ defmodule Astraea.Prover do
   end
 
   # Closed subterms with a rigid head (flex-headed ones only with `:paramod_flex`).
+  # With `:green_targets` only green subterms (lambda-superposition): no partial
+  # applications, nothing below a binder or inside the arguments of a variable head;
+  # ArgCong supplies the functional cases.
   defp non_var_subterms(%__MODULE__{} = state, term_id) do
     flex? = calculus_opt(state, :paramod_flex, false)
 
-    state.arena
-    |> collect_subterms(term_id, MapSet.new())
-    |> Enum.filter(&(flex? or not Terms.flex?(state.arena, &1)))
+    collected =
+      if calculus_opt(state, :green_targets, false),
+        do: green_subterms(state.arena, term_id, MapSet.new()),
+        else: collect_subterms(state.arena, term_id, MapSet.new())
+
+    Enum.filter(collected, &(flex? or not Terms.flex?(state.arena, &1)))
+  end
+
+  defp green_subterms(%Arena{} = arena, term_id, acc) do
+    acc =
+      if Terms.fvar?(arena, term_id) or Terms.bvar?(arena, term_id) or
+           Arena.has_loose_bvar?(arena, term_id, 0),
+         do: acc,
+         else: MapSet.put(acc, term_id)
+
+    case Terms.view(arena, term_id) do
+      {:rigid, _head, args} ->
+        Enum.reduce(args, acc, fn
+          {arg, 0}, acc -> green_subterms(arena, arg, acc)
+          _below_binder, acc -> acc
+        end)
+
+      _ ->
+        acc
+    end
   end
 
   # Flex-headed paramodulation targets left out without `:paramod_flex` (search cutoffs).
@@ -2391,8 +2795,23 @@ defmodule Astraea.Prover do
   # `D | ~p(t)` yield `C | D | s != t`, via `:paramod` with the tautology
   # `~(s = t) | s = t` and `:resolve`.
   defp try_constraint_resolution(%__MODULE__{} = state, given) do
-    if state.higher_order and calculus_opt(state, :constraint_resolution, false) do
-      partners = Enum.filter(state.active, &sos_partner?(state, given, &1))
+    if state.higher_order and calculus_opt(state, :constraint_resolution, true) do
+      # `Disagreement.pairs/4` needs two atoms with the same rigid head (or two
+      # equations of one type), so partners are filtered on literal heads before
+      # the costly renaming.
+      wanted =
+        for {pol, a} <- Ordering.eligible(state.arena, given.lits, ordering(state)),
+            (key = HeadIndex.head(state.arena, a)) != :flex,
+            into: MapSet.new(),
+            do: {opposite(pol), key}
+
+      partners =
+        Enum.filter(state.active, fn other ->
+          sos_partner?(state, given, other) and
+            Enum.any?(other.lits, fn {pol, a} ->
+              MapSet.member?(wanted, {pol, HeadIndex.head(state.arena, a)})
+            end)
+        end)
 
       each_inference(state, partners, fn st, partner ->
         {st, partner} = ensure_disjoint_fvars(st, given, partner)
@@ -2405,7 +2824,9 @@ defmodule Astraea.Prover do
               {pos_c, pos_atom, neg_c, neg_atom} =
                 if(pol1 == :pos, do: {given, a1, partner, a2}, else: {partner, a2, given, a1}),
               {:ok, pairs} <- [
-                Disagreement.pairs(st.arena, pos_atom, neg_atom, @max_disagreements)
+                Disagreement.pairs(st.arena, pos_atom, neg_atom, @max_disagreements,
+                  flex: calculus_opt(st, :constraint_flex, false)
+                )
               ],
               do: {pos_c, pos_atom, neg_c, neg_atom, pairs}
 
@@ -2416,12 +2837,15 @@ defmodule Astraea.Prover do
     end
   end
 
+  # Every pair `{s, t}` rewrites `s` to `t` in both atoms (a `:paramod` with the
+  # tautology `~(s = t) | s = t` on each side it occurs in), so that crossed pairs
+  # such as `{a, b}`, `{b, a}` also meet; the atoms are resolved if they end up equal.
   defp resolve_with_constraints(st, {pos_c, pos_atom, neg_c, neg_atom, pairs}) do
     depth = max(pos_c.depth, neg_c.depth) + 1
     guards = MapSet.union(pos_c.guards, neg_c.guards)
 
-    {st, cur, atom} =
-      Enum.reduce(pairs, {st, pos_c, pos_atom}, fn {s, t}, {st, cur, atom} ->
+    {st, pos, neg} =
+      Enum.reduce(pairs, {st, {pos_c, pos_atom}, {neg_c, neg_atom}}, fn {s, t}, {st, pos, neg} ->
         {arena, eq} = Arena.mk_eq(st.arena, s, t)
         {arena, eq_eq} = Arena.mk_eq(arena, eq, eq)
         refl_step = {:refl, st.next_step_id, eq}
@@ -2429,32 +2853,116 @@ defmodule Astraea.Prover do
         taut_step = {:cnf, st.next_step_id, refl.id, {:pos, eq_eq}, {:bool_eq, :left}}
         {st, taut} = add_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
 
-        {arena, replaced} = ProofChecker.replace_subterm(st.arena, atom, s, t)
-        {arena, new_atom} = Arena.beta_eta_norm(arena, replaced)
-
-        lits =
-          cur.lits
-          |> MapSet.delete({:pos, atom})
-          |> MapSet.put({:pos, new_atom})
-          |> MapSet.put({:neg, eq})
-
-        step = {:paramod, st.next_step_id, taut.id, cur.id, eq, {:pos, atom}, {:pos, new_atom}}
-        {st, next} = add_step(%{st | arena: arena}, step, lits, depth, guards)
-        {st, next, new_atom}
+        {st, pos} = rewrite_constraint_side(st, taut, eq, s, t, :pos, pos, depth, guards)
+        {st, neg} = rewrite_constraint_side(st, taut, eq, s, t, :neg, neg, depth, guards)
+        {st, pos, neg}
       end)
 
-    if atom == neg_atom and MapSet.member?(cur.lits, {:pos, atom}) do
+    {cur, atom} = pos
+    {neg_cur, neg_final} = neg
+
+    if atom == neg_final and MapSet.member?(cur.lits, {:pos, atom}) and
+         MapSet.member?(neg_cur.lits, {:neg, atom}) do
       resolvent =
         MapSet.union(
           MapSet.delete(cur.lits, {:pos, atom}),
-          MapSet.delete(neg_c.lits, {:neg, atom})
+          MapSet.delete(neg_cur.lits, {:neg, atom})
         )
 
-      step = {:resolve, st.next_step_id, cur.id, neg_c.id, {:pos, atom}}
+      step = {:resolve, st.next_step_id, cur.id, neg_cur.id, {:pos, atom}}
       {st, item} = add_step(st, step, resolvent, depth, guards)
       {:cont, st, [item]}
     else
       {:cont, st, []}
+    end
+  end
+
+  defp rewrite_constraint_side(st, taut, eq, s, t, pol, {clause, atom}, depth, guards) do
+    {arena, replaced} = ProofChecker.replace_subterm(st.arena, atom, s, t)
+    {arena, new_atom} = Arena.beta_eta_norm(arena, replaced)
+    st = %{st | arena: arena}
+
+    if new_atom == atom do
+      {st, {clause, atom}}
+    else
+      lits =
+        clause.lits
+        |> MapSet.delete({pol, atom})
+        |> MapSet.put({pol, new_atom})
+        |> MapSet.put({:neg, eq})
+
+      step = {:paramod, st.next_step_id, taut.id, clause.id, eq, {pol, atom}, {pol, new_atom}}
+      {st, next} = add_step(st, step, lits, depth, guards)
+      {st, {next, new_atom}}
+    end
+  end
+
+  @max_decompose_pairs 3
+
+  # Leo-III `detUniInferences` (Decomp): a negative literal `f(a1..an) != f(b1..bn)`
+  # with a rigid head `f` also yields `C | a1 != b1 | ... | an != bn`, besides the
+  # clause itself (COM024^5 needs `sk1 A != A` from `cTM (sk1 A) != cTM A`). Each
+  # differing pair `{ai, bi}` is a `:paramod` with the tautology `~(ai = bi) | ai = bi`
+  # that rewrites `ai` to `bi`; the trivial literal `~(u = u)` left at the end is
+  # resolved with `:refl`.
+  defp try_decompose_negative(%__MODULE__{} = state, given) do
+    targets =
+      if state.higher_order and calculus_opt(state, :decompose_negative, true) do
+        for {:neg, atom} = lit <- given.lits,
+            {:ok, pairs} <- [decomposition(state.arena, atom)],
+            do: {lit, pairs}
+      else
+        []
+      end
+
+    each_inference(state, targets, fn st, {{:neg, atom}, pairs} ->
+      depth = given.depth + 1
+
+      {st, {cur, atom}} =
+        Enum.reduce(pairs, {st, {given, atom}}, fn {s, t}, {st, cur} ->
+          {arena, eq} = Arena.mk_eq(st.arena, s, t)
+          {arena, eq_eq} = Arena.mk_eq(arena, eq, eq)
+          refl_step = {:refl, st.next_step_id, eq}
+          {st, refl} = add_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
+          taut_step = {:cnf, st.next_step_id, refl.id, {:pos, eq_eq}, {:bool_eq, :left}}
+          {st, taut} = add_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
+          rewrite_constraint_side(st, taut, eq, s, t, :neg, cur, depth, given.guards)
+        end)
+
+      {@tag_eq, _, _, l, r} = Arena.get_node(st.arena, atom)
+
+      if l == r and MapSet.member?(cur.lits, {:neg, atom}) do
+        {st, refl} = add_step(st, {:refl, st.next_step_id, l}, MapSet.new([{:pos, atom}]), 0)
+        lits = MapSet.delete(cur.lits, {:neg, atom})
+        step = {:resolve, st.next_step_id, refl.id, cur.id, {:pos, atom}}
+        {st, item} = add_step(st, step, lits, depth, given.guards)
+        if MapSet.size(lits) == 0, do: handle_empty_clause(st, item), else: {:cont, st, [item]}
+      else
+        {:cont, st, []}
+      end
+    end)
+  end
+
+  # The differing argument pairs of an equation between two applications of the
+  # same symbol (closed sides, so no loose bound variables).
+  defp decomposition(arena, atom) do
+    with {@tag_eq, _, _, l, r} <- Arena.get_node(arena, atom),
+         true <- l != r,
+         {:rigid, {:sym, h}, largs} <- Terms.view(arena, l),
+         {:rigid, {:sym, ^h}, rargs} <- Terms.view(arena, r),
+         true <- Terms.symbol?(arena, h) and length(largs) == length(rargs),
+         pairs = differing_args(arena, largs, rargs),
+         true <- pairs != [] and length(pairs) <= @max_decompose_pairs do
+      {:ok, pairs}
+    else
+      _ -> :error
+    end
+  end
+
+  # Rewriting `a` to `b` everywhere must not reach into `b`.
+  defp differing_args(arena, largs, rargs) do
+    for {{a, 0}, {b, 0}} <- Enum.zip(largs, rargs), a != b do
+      if Terms.subterm?(arena, b, a), do: {b, a}, else: {a, b}
     end
   end
 
@@ -3174,7 +3682,60 @@ defmodule Astraea.Prover do
         next_step_id: id + 1
     }
 
+    {state, item} = inherit_goal(state, step, item)
+    {state, item} = inherit_level(state, step, item)
+    {state, item} = inherit_guess(state, step, item)
     {inherit_sos(state, step, id), item}
+  end
+
+  # Which guessing rules a derived clause descends from, as a bit set over its
+  # ancestors (`@guess_*`): a feature of `Astraea.Engine.ClauseModel`, so a learned
+  # model can rank guessed instances. Kept only when clause features are computed.
+  defp guessing(%__MODULE__{guesses: nil} = state, _bit, fun), do: fun.(state)
+
+  defp guessing(%__MODULE__{} = state, bit, fun) do
+    case fun.(%{state | guess_ctx: bit}) do
+      {:cont, st, items} -> {:cont, %{st | guess_ctx: 0}, items}
+      other -> other
+    end
+  end
+
+  defp inherit_guess(%__MODULE__{guesses: nil} = state, _step, item), do: {state, item}
+
+  defp inherit_guess(%__MODULE__{guesses: guesses} = state, step, item) do
+    bits =
+      step
+      |> step_parents()
+      |> Enum.reduce(state.guess_ctx, &Bitwise.bor(&2, Map.get(guesses, &1, 0)))
+
+    if bits == 0,
+      do: {state, item},
+      else: {%{state | guesses: Map.put(guesses, item.id, bits)}, Map.put(item, :guess, bits)}
+  end
+
+  # Premise level of a derived clause: the highest of its parents' (input clauses
+  # get theirs from `:clause_levels` in `put_input_level/3`).
+  defp inherit_level(%__MODULE__{levels: nil} = state, _step, item), do: {state, item}
+
+  defp inherit_level(%__MODULE__{levels: levels} = state, step, item) do
+    level = step |> step_parents() |> Enum.map(&Map.get(levels, &1, 0)) |> Enum.max(fn -> 0 end)
+    {%{state | levels: Map.put(levels, item.id, level)}, Map.put(item, :level, level)}
+  end
+
+  defp put_input_level(%__MODULE__{levels: nil} = state, item, _index), do: {state, item}
+
+  defp put_input_level(%__MODULE__{levels: levels} = state, item, index) do
+    level = state.opts |> Keyword.fetch!(:clause_levels) |> Map.get(index, 0)
+    {%{state | levels: Map.put(levels, item.id, level)}, Map.put(item, :level, level)}
+  end
+
+  # A clause derived from a goal clause is a goal clause (the `:goal` priority).
+  defp inherit_goal(%__MODULE__{goal_ids: nil} = state, _step, item), do: {state, item}
+
+  defp inherit_goal(%__MODULE__{} = state, step, item) do
+    if Enum.any?(step_parents(step), &MapSet.member?(state.goal_ids, &1)),
+      do: {%{state | goal_ids: MapSet.put(state.goal_ids, item.id)}, Map.put(item, :goal, true)},
+      else: {state, item}
   end
 
   # Set of support (Leo-III `PropSOS`): a clause inherits the mark from any premise.
@@ -3240,6 +3801,32 @@ defmodule Astraea.Prover do
       lits_by_weight: lit_weights |> Enum.sort_by(&(-elem(&1, 1))) |> Enum.map(&elem(&1, 0))
     }
     |> Map.put(:sfv, Subsumption.clause_fv(state.arena, lits))
+  end
+
+  # Features of `Astraea.Engine.ClauseModel`, computed only for clauses that enter
+  # the passive set (most derived clauses are simplified away or discarded first).
+  defp put_clause_features(%__MODULE__{clause_features: false}, item), do: item
+  defp put_clause_features(_state, item) when is_map_key(item, :ml), do: item
+
+  defp put_clause_features(%__MODULE__{} = state, item) do
+    max_lit_weight =
+      case item.lits_by_weight do
+        [{_pol, id} | _] -> elem(Arena.term_weight_and_vars(state.arena, id), 0)
+        [] -> 0
+      end
+
+    info = %{
+      num_lits: MapSet.size(item.lits),
+      weight: item.weight,
+      depth: item.depth,
+      num_fvars: MapSet.size(item.fvars),
+      max_lit_weight: max_lit_weight,
+      iteration: state.iterations,
+      fv: item.fv,
+      guess: Map.get(item, :guess, 0)
+    }
+
+    Map.put(item, :ml, ClauseModel.features(state.arena, item.lits, info, state.conj_syms))
   end
 
   # ---------------------------------------------------------------------------
@@ -3349,11 +3936,48 @@ defmodule Astraea.Prover do
          state
          |> stats()
          |> Map.put(:proof_length, length(proof_steps))
-         |> Map.put(:arena, state.arena)}
+         |> Map.put(:arena, state.arena)
+         |> put_given_trace(state, proof_steps)}
 
       {:error, reason} ->
         {:error, {:lcf_verification_failed, reason, proof_steps}}
     end
+  end
+
+  # Training data for `Astraea.Engine.ClauseModel` (`trace_given: true`): the
+  # features of every selected given clause with label 1 when it, or the clause it
+  # was simplified to, is part of the refutation.
+  defp trace_given(%__MODULE__{trace: nil} = state, _given), do: state
+
+  defp trace_given(%__MODULE__{trace: trace} = state, %{ml: ml} = given) do
+    sample = {given.id, ClauseModel.with_goal(ml, Map.get(given, :goal, false))}
+    %{state | trace: %{trace | samples: [sample | trace.samples]}}
+  end
+
+  defp trace_given(state, _given), do: state
+
+  defp trace_alias(%__MODULE__{trace: nil} = state, _id, _selected), do: state
+  defp trace_alias(state, id, id), do: state
+
+  defp trace_alias(%__MODULE__{trace: trace} = state, id, selected),
+    do: %{state | trace: %{trace | alias: Map.put(trace.alias, id, selected)}}
+
+  defp put_given_trace(stats, %__MODULE__{trace: nil}, _proof_steps), do: stats
+
+  defp put_given_trace(stats, %__MODULE__{trace: trace}, proof_steps) do
+    in_proof =
+      Enum.reduce(proof_steps, MapSet.new(), fn step, acc ->
+        id = elem(step, 1)
+        acc = MapSet.put(acc, id)
+        if sel = trace.alias[id], do: MapSet.put(acc, sel), else: acc
+      end)
+
+    samples =
+      Enum.map(trace.samples, fn {id, feats} ->
+        {feats, if(MapSet.member?(in_proof, id), do: 1, else: 0)}
+      end)
+
+    Map.put(stats, :given_trace, samples)
   end
 
   defp extract_proof_dag(steps_map, root_id) do
@@ -3408,6 +4032,7 @@ defmodule Astraea.Prover do
       total_steps: state.next_step_id - 1,
       arena_nodes: map_size(state.arena.nodes),
       discarded_clauses: state.discarded_clauses,
+      guessed_clauses: if(state.guesses, do: map_size(state.guesses), else: 0),
       forward_subsumed: state.forward_subsumed,
       backward_subsumed: state.backward_subsumed,
       rewrites: state.rewrites,
@@ -3421,6 +4046,8 @@ defmodule Astraea.Prover do
       complete: reasons == [],
       incomplete_reasons: reasons,
       avatar_splits: state.avatar_splits,
+      avatar_models: state.avatar_models,
+      avatar_locked: map_size(state.locked),
       domain_instances: state.domain_instances
     }
 
@@ -3458,7 +4085,8 @@ defmodule Astraea.Prover do
       input: state.input_incomplete != [],
       partial_input: Keyword.has_key?(state.opts, :seed),
       unification_cutoffs: state.unification_cutoffs > 0,
-      sos: state.sos
+      sos: state.sos,
+      avatar_unchecked: state.avatar_unchecked
     ]
     |> Enum.filter(&elem(&1, 1))
     |> Enum.map(&elem(&1, 0))
@@ -3655,15 +4283,43 @@ defmodule Astraea.Prover do
     end
   end
 
+  # Like Leo-III (`realProblem`: `initialProblem union processed`), every call gets
+  # the whole input; without it the prover only sees whatever input clauses are
+  # active or among the best passive ones, and on e.g. SWW473^1 E misses the proof
+  # Leo-III's call finds in under a second.
+  # AVATAR components only hold under their guards, so an external refutation that
+  # used them would not refute the problem.
+  # The input of every call: the preprocessed formulas with their roles (items with
+  # ids `{:formula, i}`), or else the input clauses.
+  defp coop_init(%__MODULE__{} = state, axiom_items) do
+    formulas =
+      state.opts
+      |> Keyword.get(:cooperate_formulas, [])
+      |> Enum.with_index(fn {lits, role, cnf}, i ->
+        %{id: {:formula, i}, lits: lits, guards: MapSet.new(), coop_role: role, cnf: cnf}
+      end)
+
+    %{state | coop_input: axiom_items, coop_formulas: formulas}
+  end
+
   defp coop_snapshot(%__MODULE__{} = state) do
     passive_budget = max(state.coop_max_clauses - length(state.active), 0)
     best_passive = PassiveQueue.take_best(state.passive, passive_budget)
-    Enum.uniq_by(HeadIndex.values(state.units) ++ state.active ++ best_passive, & &1.id)
+
+    input = if state.coop_formulas != [], do: state.coop_formulas, else: state.coop_input
+
+    (input ++ HeadIndex.values(state.units) ++ state.active ++ best_passive)
+    |> Enum.uniq_by(& &1.id)
+    |> Enum.filter(&(MapSet.size(&1.guards) == 0))
   end
 
   defp dispatch_external(%__MODULE__{} = state, name, ext_opts, items, clauses, remaining) do
     prover = Keyword.get(ext_opts, :spec, name)
-    ext_opts = Keyword.update(ext_opts, :timeout_ms, remaining, &min(&1, remaining))
+
+    ext_opts =
+      ext_opts
+      |> Keyword.update(:timeout_ms, remaining, &min(&1, remaining))
+      |> Keyword.put(:roles, Enum.map(items, &Map.get(&1, :coop_role, "axiom")))
 
     written =
       try do
@@ -3704,7 +4360,8 @@ defmodule Astraea.Prover do
       iteration: state.iterations,
       clauses_sent: tuple_size(call.items),
       szs_status: res.status,
-      elapsed_ms: res.elapsed_ms
+      elapsed_ms: res.elapsed_ms,
+      answered_vm_ms: elem(:erlang.statistics(:wall_clock), 0)
     }
 
     if External.SZS.classify(res.status) == :unsat do
@@ -3714,6 +4371,7 @@ defmodule Astraea.Prover do
         |> Reconstruct.clause_indices()
         |> Enum.filter(&(&1 < tuple_size(call.items)))
         |> Enum.map(&elem(call.items, &1))
+        |> formulas_to_input(state)
 
       reconstruct_core(state, res, core_items, Map.put(entry, :core_size, length(core_items)))
     else
@@ -3724,6 +4382,25 @@ defmodule Astraea.Prover do
   defp handle_external_answer(%__MODULE__{} = state, call, {:error, reason}) do
     {:cont,
      log_external(state, %{prover: call.prover, iteration: state.iterations, error: reason})}
+  end
+
+  # A formula in the core stands for its CNF among the input clauses (all input
+  # clauses if none of them is left, e.g. after `drop_oversized/2`).
+  defp formulas_to_input(items, %__MODULE__{} = state) do
+    {formulas, clauses} = Enum.split_with(items, &match?({:formula, _}, &1.id))
+
+    cnf =
+      formulas
+      |> Enum.flat_map(& &1.cnf)
+      |> MapSet.new()
+
+    own = Enum.filter(state.coop_input, &MapSet.member?(cnf, &1.lits))
+
+    cond do
+      formulas == [] -> clauses
+      own == [] -> Enum.uniq_by(state.coop_input ++ clauses, & &1.id)
+      true -> Enum.uniq_by(own ++ clauses, & &1.id)
+    end
   end
 
   defp reconstruct_core(%__MODULE__{} = state, res, [], entry) do
@@ -3768,6 +4445,7 @@ defmodule Astraea.Prover do
 
   defp unverified_answer(%__MODULE__{} = state, res, entry) do
     state = log_external(state, entry)
+    if Keyword.get(state.opts, :announce_unverified, false), do: announce_unverified(res, entry)
 
     if Keyword.get(state.opts, :trust_external, false) do
       result_stats =
@@ -3784,6 +4462,17 @@ defmodule Astraea.Prover do
     else
       {:cont, state}
     end
+  end
+
+  # A comment line for benchmarks: without `:trust_external` the answer is dropped,
+  # so the output would not show that the external prover had found a refutation.
+  # The time is when the answer arrived (the reconstruction may take the rest of the
+  # slice), counted from the start of the VM like the CLI's time limit.
+  defp announce_unverified(res, entry) do
+    IO.puts(
+      "% Unverified external refutation: #{entry.prover} #{res.status} at #{entry.answered_vm_ms} ms " <>
+        "(#{entry.core_size} core clauses, reconstruction: #{inspect(Map.get(entry, :reconstruction, :no_core))})"
+    )
   end
 
   defp log_external(%__MODULE__{} = state, entry),

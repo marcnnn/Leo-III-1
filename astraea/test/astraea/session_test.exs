@@ -59,12 +59,13 @@ defmodule Astraea.SessionTest do
       {:ok, session} = Session.start_link()
 
       # 1. init_theory
-      init_req = Jason.encode!(%{
-        "jsonrpc" => "2.0",
-        "method" => "init_theory",
-        "params" => %{"source" => @theory_src},
-        "id" => 1
-      })
+      init_req =
+        Jason.encode!(%{
+          "jsonrpc" => "2.0",
+          "method" => "init_theory",
+          "params" => %{"source" => @theory_src},
+          "id" => 1
+        })
 
       resp1 = Interactive.handle_message(session, init_req)
       assert {:ok, decoded1} = Jason.decode(resp1)
@@ -73,12 +74,13 @@ defmodule Astraea.SessionTest do
       assert decoded1["result"]["background_clauses"] >= 2
 
       # 2. prove_goal
-      prove_req = Jason.encode!(%{
-        "jsonrpc" => "2.0",
-        "method" => "prove_goal",
-        "params" => %{"source" => @goal1_src, "timeout_ms" => 2000},
-        "id" => 2
-      })
+      prove_req =
+        Jason.encode!(%{
+          "jsonrpc" => "2.0",
+          "method" => "prove_goal",
+          "params" => %{"source" => @goal1_src, "timeout_ms" => 2000},
+          "id" => 2
+        })
 
       resp2 = Interactive.handle_message(session, prove_req)
       assert {:ok, decoded2} = Jason.decode(resp2)
@@ -86,12 +88,13 @@ defmodule Astraea.SessionTest do
       assert decoded2["result"]["szs"] == "Theorem"
 
       # 3. session_stats
-      stats_req = Jason.encode!(%{
-        "jsonrpc" => "2.0",
-        "method" => "session_stats",
-        "params" => %{},
-        "id" => 3
-      })
+      stats_req =
+        Jason.encode!(%{
+          "jsonrpc" => "2.0",
+          "method" => "session_stats",
+          "params" => %{},
+          "id" => 3
+        })
 
       resp3 = Interactive.handle_message(session, stats_req)
       assert {:ok, decoded3} = Jason.decode(resp3)
@@ -176,7 +179,9 @@ defmodule Astraea.SessionTest do
       checkpoint_path = Path.join(tmp_dir, "checkpoint.json")
 
       # 1. Run batch
-      assert {:ok, report} = Ltb.run_batch(spec_path, checkpoint_file: checkpoint_path, timeout_ms: 2000)
+      assert {:ok, report} =
+               Ltb.run_batch(spec_path, checkpoint_file: checkpoint_path, timeout_ms: 2000)
+
       assert report.total_problems == 2
       assert report.solved == 2
       assert report.solve_rate_pct == 100.0
@@ -188,7 +193,9 @@ defmodule Astraea.SessionTest do
       assert File.read!(out1) =~ "% SZS status Theorem"
 
       # 2. Re-run batch with checkpoint (should use cached results)
-      assert {:ok, report2} = Ltb.run_batch(spec_path, checkpoint_file: checkpoint_path, timeout_ms: 2000)
+      assert {:ok, report2} =
+               Ltb.run_batch(spec_path, checkpoint_file: checkpoint_path, timeout_ms: 2000)
+
       assert report2.solved == 2
 
       File.rm_rf!(tmp_dir)

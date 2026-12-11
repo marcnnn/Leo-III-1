@@ -87,7 +87,9 @@ defmodule Astraea.Leo3WiringTest do
       # The instance `~ (s @ p) | t @ s`, with no variables left.
       assert Enum.any?(inst, fn clause ->
                MapSet.size(clause) == 2 and
-                 Enum.all?(clause, fn {_pol, atom} -> Enum.empty?(Arena.free_vars(arena, atom)) end)
+                 Enum.all?(clause, fn {_pol, atom} ->
+                   Enum.empty?(Arena.free_vars(arena, atom))
+                 end)
              end)
 
       assert {:proved, _, _} = result = Prover.prove_string(@sets_src, instantiate_sets: true)

@@ -43,6 +43,9 @@ defmodule Astraea.Arena do
   @comb_b 4
   @comb_c 5
 
+  # Entries in the `memoize/3` cache before it is dropped (about 60 bytes each)
+  @max_memo_entries 250_000
+
   # Node flag bits
   @flag_has_bvar 0x01
   @flag_has_fvar 0x02
@@ -60,7 +63,10 @@ defmodule Astraea.Arena do
             node_index: %{},
             symbols: %{},
             symbol_names: %{},
-            next_symbol_id: 1
+            next_symbol_id: 1,
+            memo: %{},
+            # `{weight, free-variable multiset}` per node, see `term_weight_and_vars/2`.
+            kbo_meta: %{}
 
   @type t :: %__MODULE__{}
 
@@ -71,7 +77,6 @@ defmodule Astraea.Arena do
     {arena, _} = mk_const(arena, "$false", :o)
     arena
   end
-
 
   @spec ty_o() :: type_id()
   def ty_o, do: @ty_o
@@ -143,7 +148,13 @@ defmodule Astraea.Arena do
   @doc """
   Encodes a single 12-byte arena node: `<<tag::8, flags::8, type_id::16, left::32, right::32>>`.
   """
-  @spec encode_node(non_neg_integer(), non_neg_integer(), type_id(), non_neg_integer(), non_neg_integer()) ::
+  @spec encode_node(
+          non_neg_integer(),
+          non_neg_integer(),
+          type_id(),
+          non_neg_integer(),
+          non_neg_integer()
+        ) ::
           <<_::96>>
   def encode_node(tag, flags, type_id, left, right) do
     <<tag::8, flags::8, type_id::16-big, left::32-big, right::32-big>>
@@ -155,15 +166,27 @@ defmodule Astraea.Arena do
     {tag, flags, type_id, left, right}
   end
 
+  # `nodes` holds decoded tuples, so callers iterating it get them unchanged.
+  def decode_node({_tag, _flags, _type_id, _left, _right} = node), do: node
+
   @doc """
-  Hash-conses a 12-byte node into the arena, returning `{arena, term_id}` in O(1).
+  Hash-conses a node into the arena, returning `{arena, term_id}` in O(1). Nodes are
+  stored decoded, as `{tag, flags, type_id, left, right}`, because `get_node/2` is the
+  hottest call in the prover; `to_flat_binary/1` packs them into the 12-byte layout.
   """
-  @spec intern_node(t(), non_neg_integer(), non_neg_integer(), type_id(), non_neg_integer(), non_neg_integer()) ::
+  @spec intern_node(
+          t(),
+          non_neg_integer(),
+          non_neg_integer(),
+          type_id(),
+          non_neg_integer(),
+          non_neg_integer()
+        ) ::
           {t(), term_id()}
   def intern_node(%__MODULE__{} = arena, tag, flags, type_id, left, right) do
-    packed = encode_node(tag, flags, type_id, left, right)
+    node = {tag, flags, type_id, left, right}
 
-    case Map.fetch(arena.node_index, packed) do
+    case Map.fetch(arena.node_index, node) do
       {:ok, id} ->
         {arena, id}
 
@@ -172,8 +195,9 @@ defmodule Astraea.Arena do
 
         arena = %{
           arena
-          | nodes: Map.put(arena.nodes, id, packed),
-            node_index: Map.put(arena.node_index, packed, id)
+          | nodes: Map.put(arena.nodes, id, node),
+            node_index: Map.put(arena.node_index, node, id),
+            kbo_meta: Map.put(arena.kbo_meta, id, node_kbo_meta(arena, node))
         }
 
         {arena, id}
@@ -203,10 +227,9 @@ defmodule Astraea.Arena do
   @doc "Looks up an already-interned constant term_id without allocating."
   @spec lookup_const(t(), String.t(), term()) :: term_id() | nil
   def lookup_const(%__MODULE__{} = arena, name, ty) do
-    with {:ok, ty_id} <- (if is_integer(ty), do: {:ok, ty}, else: Map.fetch(arena.types, ty)),
+    with {:ok, ty_id} <- if(is_integer(ty), do: {:ok, ty}, else: Map.fetch(arena.types, ty)),
          {:ok, sym_id} <- Map.fetch(arena.symbols, name) do
-      packed = encode_node(@tag_const, 0, ty_id, sym_id, 0)
-      Map.get(arena.node_index, packed)
+      Map.get(arena.node_index, {@tag_const, 0, ty_id, sym_id, 0})
     else
       _ -> nil
     end
@@ -347,11 +370,7 @@ defmodule Astraea.Arena do
 
   @spec get_node(t(), term_id()) ::
           {non_neg_integer(), non_neg_integer(), type_id(), non_neg_integer(), non_neg_integer()}
-  def get_node(%__MODULE__{} = arena, id) do
-    arena.nodes
-    |> Map.fetch!(id)
-    |> decode_node()
-  end
+  def get_node(%__MODULE__{nodes: nodes}, id), do: Map.fetch!(nodes, id)
 
   # ---------------------------------------------------------------------------
   # Reference De Bruijn Shifting, Substitution, and Beta-Eta Normalization
@@ -369,44 +388,50 @@ defmodule Astraea.Arena do
     if band(flags, @flag_has_bvar) == 0 do
       {arena, term_id}
     else
-      case tag do
-        @tag_bvar ->
-          if left >= cutoff do
-            mk_bvar(arena, left + delta, ty_id)
-          else
-            {arena, term_id}
-          end
+      memoize(arena, {:shift, term_id, delta, cutoff}, fn arena ->
+        do_shift(arena, term_id, tag, ty_id, left, right, delta, cutoff)
+      end)
+    end
+  end
 
-        @tag_app ->
-          {arena, l2} = shift(arena, left, delta, cutoff)
-          {arena, r2} = shift(arena, right, delta, cutoff)
-          mk_app(arena, l2, r2)
-
-        @tag_lam ->
-          {arena, b2} = shift(arena, right, delta, cutoff + 1)
-          mk_lam(arena, left, b2)
-
-        @tag_forall ->
-          {arena, b2} = shift(arena, right, delta, cutoff + 1)
-          mk_forall(arena, left, b2)
-
-        @tag_eq ->
-          {arena, l2} = shift(arena, left, delta, cutoff)
-          {arena, r2} = shift(arena, right, delta, cutoff)
-          mk_eq(arena, l2, r2)
-
-        @tag_or ->
-          {arena, l2} = shift(arena, left, delta, cutoff)
-          {arena, r2} = shift(arena, right, delta, cutoff)
-          mk_or(arena, l2, r2)
-
-        @tag_not ->
-          {arena, l2} = shift(arena, left, delta, cutoff)
-          mk_not(arena, l2)
-
-        _ ->
+  defp do_shift(arena, term_id, tag, ty_id, left, right, delta, cutoff) do
+    case tag do
+      @tag_bvar ->
+        if left >= cutoff do
+          mk_bvar(arena, left + delta, ty_id)
+        else
           {arena, term_id}
-      end
+        end
+
+      @tag_app ->
+        {arena, l2} = shift(arena, left, delta, cutoff)
+        {arena, r2} = shift(arena, right, delta, cutoff)
+        mk_app(arena, l2, r2)
+
+      @tag_lam ->
+        {arena, b2} = shift(arena, right, delta, cutoff + 1)
+        mk_lam(arena, left, b2)
+
+      @tag_forall ->
+        {arena, b2} = shift(arena, right, delta, cutoff + 1)
+        mk_forall(arena, left, b2)
+
+      @tag_eq ->
+        {arena, l2} = shift(arena, left, delta, cutoff)
+        {arena, r2} = shift(arena, right, delta, cutoff)
+        mk_eq(arena, l2, r2)
+
+      @tag_or ->
+        {arena, l2} = shift(arena, left, delta, cutoff)
+        {arena, r2} = shift(arena, right, delta, cutoff)
+        mk_or(arena, l2, r2)
+
+      @tag_not ->
+        {arena, l2} = shift(arena, left, delta, cutoff)
+        mk_not(arena, l2)
+
+      _ ->
+        {arena, term_id}
     end
   end
 
@@ -420,46 +445,52 @@ defmodule Astraea.Arena do
     if band(flags, @flag_has_bvar) == 0 do
       {arena, body_id}
     else
-      case tag do
-        @tag_bvar ->
-          cond do
-            left == bvar_idx -> {arena, replacement_id}
-            left > bvar_idx -> mk_bvar(arena, left - 1, ty_id)
-            true -> {arena, body_id}
-          end
+      memoize(arena, {:subst_bvar, body_id, bvar_idx, replacement_id}, fn arena ->
+        do_subst_bvar(arena, body_id, tag, ty_id, left, right, bvar_idx, replacement_id)
+      end)
+    end
+  end
 
-        @tag_app ->
-          {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
-          {arena, r2} = subst_bvar(arena, right, bvar_idx, replacement_id)
-          mk_app(arena, l2, r2)
+  defp do_subst_bvar(arena, body_id, tag, ty_id, left, right, bvar_idx, replacement_id) do
+    case tag do
+      @tag_bvar ->
+        cond do
+          left == bvar_idx -> {arena, replacement_id}
+          left > bvar_idx -> mk_bvar(arena, left - 1, ty_id)
+          true -> {arena, body_id}
+        end
 
-        @tag_lam ->
-          {arena, rep_shifted} = shift(arena, replacement_id, 1, 0)
-          {arena, b2} = subst_bvar(arena, right, bvar_idx + 1, rep_shifted)
-          mk_lam(arena, left, b2)
+      @tag_app ->
+        {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
+        {arena, r2} = subst_bvar(arena, right, bvar_idx, replacement_id)
+        mk_app(arena, l2, r2)
 
-        @tag_forall ->
-          {arena, rep_shifted} = shift(arena, replacement_id, 1, 0)
-          {arena, b2} = subst_bvar(arena, right, bvar_idx + 1, rep_shifted)
-          mk_forall(arena, left, b2)
+      @tag_lam ->
+        {arena, rep_shifted} = shift(arena, replacement_id, 1, 0)
+        {arena, b2} = subst_bvar(arena, right, bvar_idx + 1, rep_shifted)
+        mk_lam(arena, left, b2)
 
-        @tag_eq ->
-          {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
-          {arena, r2} = subst_bvar(arena, right, bvar_idx, replacement_id)
-          mk_eq(arena, l2, r2)
+      @tag_forall ->
+        {arena, rep_shifted} = shift(arena, replacement_id, 1, 0)
+        {arena, b2} = subst_bvar(arena, right, bvar_idx + 1, rep_shifted)
+        mk_forall(arena, left, b2)
 
-        @tag_or ->
-          {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
-          {arena, r2} = subst_bvar(arena, right, bvar_idx, replacement_id)
-          mk_or(arena, l2, r2)
+      @tag_eq ->
+        {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
+        {arena, r2} = subst_bvar(arena, right, bvar_idx, replacement_id)
+        mk_eq(arena, l2, r2)
 
-        @tag_not ->
-          {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
-          mk_not(arena, l2)
+      @tag_or ->
+        {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
+        {arena, r2} = subst_bvar(arena, right, bvar_idx, replacement_id)
+        mk_or(arena, l2, r2)
 
-        _ ->
-          {arena, body_id}
-      end
+      @tag_not ->
+        {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
+        mk_not(arena, l2)
+
+      _ ->
+        {arena, body_id}
     end
   end
 
@@ -470,6 +501,18 @@ defmodule Astraea.Arena do
   def beta_eta_norm(%__MODULE__{} = arena, term_id) do
     {tag, _flags, _ty_id, left, right} = get_node(arena, term_id)
 
+    if tag in [@tag_app, @tag_lam, @tag_forall, @tag_eq, @tag_or, @tag_not] do
+      {arena, norm_id} =
+        memoize(arena, {:norm, term_id}, &do_beta_eta_norm(&1, term_id, tag, left, right))
+
+      # A normal form is its own normal form.
+      {%{arena | memo: memo_put(arena.memo, {:norm, norm_id}, norm_id)}, norm_id}
+    else
+      {arena, term_id}
+    end
+  end
+
+  defp do_beta_eta_norm(arena, term_id, tag, left, right) do
     case tag do
       @tag_app ->
         {arena, f_norm} = beta_eta_norm(arena, left)
@@ -555,6 +598,33 @@ defmodule Astraea.Arena do
         {arena, term_id}
     end
   end
+
+  @doc """
+  Returns the cached result for `key`, or computes it with `compute.(arena)` and
+  caches it. Hash-consed terms never change, so a result that depends only on term
+  ids (as for `shift/4`, `subst_bvar/4` and `beta_eta_norm/2`) holds for the arena's
+  lifetime. Caching makes such walks linear in the size of the term DAG: walked as
+  trees, shared definitions blow up exponentially (clausifying NUM642^4 took 131 s).
+  Keys are tuples whose first element names the operation.
+  """
+  @spec memoize(t(), tuple(), (t() -> {t(), term()})) :: {t(), term()}
+  def memoize(%__MODULE__{memo: memo} = arena, key, compute) do
+    case memo do
+      %{^key => result} ->
+        {arena, result}
+
+      _ ->
+        {arena, result} = compute.(arena)
+        {%{arena | memo: memo_put(arena.memo, key, result)}, result}
+    end
+  end
+
+  # The cache is dropped when full: search keeps adding entries, and every strategy
+  # carries its own arena. A miss only costs recomputation.
+  defp memo_put(memo, key, result) when map_size(memo) >= @max_memo_entries,
+    do: %{key => result}
+
+  defp memo_put(memo, key, result), do: Map.put(memo, key, result)
 
   @doc "Checks if term_id is a boolean constant matching name (e.g. \"$true\" or \"$false\")."
   @spec truth_const?(t(), term_id(), String.t()) :: boolean()
@@ -649,6 +719,7 @@ defmodule Astraea.Arena do
 
   def subst_fvar(%__MODULE__{} = arena, term_id, subst) do
     {arena, raw} = do_subst_fvar(arena, term_id, subst, 0)
+
     if raw == term_id do
       {arena, term_id}
     else
@@ -1179,11 +1250,73 @@ defmodule Astraea.Arena do
   # ---------------------------------------------------------------------------
 
   @doc """
+  Whether the tree size of `term_id` (the weight of `term_weight_and_vars/2`)
+  exceeds `limit`. Stops after `limit` nodes, so it is cheap on huge shared terms.
+  """
+  @spec tree_size_exceeds?(t(), term_id(), non_neg_integer()) :: boolean()
+  def tree_size_exceeds?(%__MODULE__{} = arena, term_id, limit),
+    do: count_nodes(arena, [term_id], limit + 1) == 0
+
+  # Counts down `budget` per node over a work list; 0 means the budget ran out.
+  defp count_nodes(_arena, _stack, 0), do: 0
+  defp count_nodes(_arena, [], budget), do: budget
+
+  defp count_nodes(arena, [id | rest], budget) do
+    {tag, _flags, _ty_id, left, right} = get_node(arena, id)
+
+    stack =
+      case tag do
+        t when t in [@tag_app, @tag_eq, @tag_or] -> [left, right | rest]
+        t when t in [@tag_lam, @tag_forall] -> [right | rest]
+        @tag_not -> [left | rest]
+        _ -> rest
+      end
+
+    count_nodes(arena, stack, budget - 1)
+  end
+
+  @doc """
   Computes the structural weight and free-variable multiset of `term_id` for KBO.
   """
   @spec term_weight_and_vars(t(), term_id()) ::
           {pos_integer(), %{non_neg_integer() => pos_integer()}}
-  def term_weight_and_vars(%__MODULE__{} = arena, term_id) do
+  def term_weight_and_vars(%__MODULE__{kbo_meta: meta} = arena, term_id) do
+    case meta do
+      %{^term_id => wv} -> wv
+      _ -> walk_weight_and_vars(arena, term_id)
+    end
+  end
+
+  # Computed once per node when it is interned; children are interned first.
+  defp node_kbo_meta(arena, {tag, _flags, _ty_id, left, right}) do
+    case tag do
+      @tag_fvar ->
+        {1, %{left => 1}}
+
+      t when t in [@tag_bvar, @tag_const, @tag_comb, @tag_skolem] ->
+        {1, %{}}
+
+      @tag_not ->
+        {w, v} = term_weight_and_vars(arena, left)
+        {1 + w, v}
+
+      t when t in [@tag_lam, @tag_forall] ->
+        {w, v} = term_weight_and_vars(arena, right)
+        {1 + w, v}
+
+      t when t in [@tag_app, @tag_eq, @tag_or] ->
+        {wl, vl} = term_weight_and_vars(arena, left)
+        {wr, vr} = term_weight_and_vars(arena, right)
+        {1 + wl + wr, merge_vars(vl, vr)}
+    end
+  end
+
+  defp merge_vars(vl, vr) when map_size(vl) == 0, do: vr
+  defp merge_vars(vl, vr) when map_size(vr) == 0, do: vl
+  defp merge_vars(vl, vr), do: Map.merge(vl, vr, fn _k, c1, c2 -> c1 + c2 end)
+
+  # The reference walk, for arenas whose nodes lack `kbo_meta`.
+  defp walk_weight_and_vars(arena, term_id) do
     {tag, _flags, _ty_id, left, right} = get_node(arena, term_id)
 
     case tag do
@@ -1333,9 +1466,9 @@ defmodule Astraea.Arena do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Serializes a term DAG rooted at `root_id` into a canonical structural binary
-  (independent of arena insertion order) and computes its 32-bit content-addressed
-  Skolem hash.
+  The 32-bit content-addressed Skolem hash of the term DAG rooted at `root_id`,
+  taken from its canonical digest (`canonical_bytes/2`), so it does not depend on
+  arena insertion order.
   """
   @spec skolem_hash(t(), term_id()) :: non_neg_integer()
   def skolem_hash(%__MODULE__{} = arena, root_id) do
@@ -1351,61 +1484,81 @@ defmodule Astraea.Arena do
     intern_node(arena, @tag_skolem, 0, ty_id, sk_hash, quantified_predicate_id)
   end
 
+  @doc """
+  A canonical structural digest of `term_id`, independent of arena insertion order:
+  the SHA-256 of the node's tag and type with the digests of its children (a Merkle
+  hash), so it is linear in the size of the term DAG. A plain serialization would
+  be as large as the term as a tree, which is exponential for shared definitions.
+  """
   @spec canonical_bytes(t(), term_id()) :: binary()
   def canonical_bytes(%__MODULE__{} = arena, term_id) do
+    {digest, _memo} = canonical_digest(arena, term_id, %{})
+    digest
+  end
+
+  defp canonical_digest(arena, term_id, memo) do
+    case memo do
+      %{^term_id => digest} ->
+        {digest, memo}
+
+      _ ->
+        {bytes, memo} = canonical_node_bytes(arena, term_id, memo)
+        digest = :crypto.hash(:sha256, bytes)
+        {digest, Map.put(memo, term_id, digest)}
+    end
+  end
+
+  defp canonical_node_bytes(arena, term_id, memo) do
     {tag, _flags, ty_id, left, right} = get_node(arena, term_id)
     ty_bytes = canonical_type_bytes(arena, ty_id)
 
     case tag do
       @tag_const ->
         name = Map.fetch!(arena.symbol_names, left)
-        <<@tag_const::8, ty_bytes::binary, byte_size(name)::16-big, name::binary>>
+        {<<@tag_const::8, ty_bytes::binary, byte_size(name)::16-big, name::binary>>, memo}
 
       @tag_bvar ->
-        <<@tag_bvar::8, ty_bytes::binary, left::32-big>>
+        {<<@tag_bvar::8, ty_bytes::binary, left::32-big>>, memo}
 
       @tag_fvar ->
-        <<@tag_fvar::8, ty_bytes::binary, left::32-big>>
+        {<<@tag_fvar::8, ty_bytes::binary, left::32-big>>, memo}
 
       @tag_comb ->
-        <<@tag_comb::8, ty_bytes::binary, left::8>>
+        {<<@tag_comb::8, ty_bytes::binary, left::8>>, memo}
 
       @tag_skolem ->
-        <<@tag_skolem::8, ty_bytes::binary, left::32-big>>
+        {<<@tag_skolem::8, ty_bytes::binary, left::32-big>>, memo}
 
-      @tag_app ->
-        <<@tag_app::8, ty_bytes::binary, canonical_bytes(arena, left)::binary,
-          canonical_bytes(arena, right)::binary>>
+      tag when tag in [@tag_app, @tag_eq, @tag_or] ->
+        {l, memo} = canonical_digest(arena, left, memo)
+        {r, memo} = canonical_digest(arena, right, memo)
+        ty_part = if tag == @tag_app, do: ty_bytes, else: <<>>
+        {<<tag::8, ty_part::binary, l::binary, r::binary>>, memo}
 
-      @tag_lam ->
+      tag when tag in [@tag_lam, @tag_forall] ->
+        {b, memo} = canonical_digest(arena, right, memo)
         dom_bytes = canonical_type_bytes(arena, left)
-
-        <<@tag_lam::8, ty_bytes::binary, dom_bytes::binary,
-          canonical_bytes(arena, right)::binary>>
-
-      @tag_forall ->
-        dom_bytes = canonical_type_bytes(arena, left)
-
-        <<@tag_forall::8, ty_bytes::binary, dom_bytes::binary,
-          canonical_bytes(arena, right)::binary>>
-
-      @tag_eq ->
-        <<@tag_eq::8, canonical_bytes(arena, left)::binary, canonical_bytes(arena, right)::binary>>
-
-      @tag_or ->
-        <<@tag_or::8, canonical_bytes(arena, left)::binary, canonical_bytes(arena, right)::binary>>
+        {<<tag::8, ty_bytes::binary, dom_bytes::binary, b::binary>>, memo}
 
       @tag_not ->
-        <<@tag_not::8, canonical_bytes(arena, left)::binary>>
+        {l, memo} = canonical_digest(arena, left, memo)
+        {<<@tag_not::8, l::binary>>, memo}
     end
   end
 
   defp canonical_type_bytes(%__MODULE__{} = arena, ty_id) do
     case Map.fetch!(arena.type_table, ty_id) do
-      :o -> <<0>>
-      :i -> <<1>>
-      {:base, name} -> <<2, byte_size(name)::16-big, name::binary>>
-      {:arrow, d, c} -> <<3, canonical_type_bytes(arena, d)::binary, canonical_type_bytes(arena, c)::binary>>
+      :o ->
+        <<0>>
+
+      :i ->
+        <<1>>
+
+      {:base, name} ->
+        <<2, byte_size(name)::16-big, name::binary>>
+
+      {:arrow, d, c} ->
+        <<3, canonical_type_bytes(arena, d)::binary, canonical_type_bytes(arena, c)::binary>>
     end
   end
 
@@ -1421,7 +1574,10 @@ defmodule Astraea.Arena do
       <<>>
     else
       0..(count - 1)
-      |> Enum.map(&Map.fetch!(arena.nodes, &1))
+      |> Enum.map(fn id ->
+        {tag, flags, type_id, left, right} = Map.fetch!(arena.nodes, id)
+        encode_node(tag, flags, type_id, left, right)
+      end)
       |> IO.iodata_to_binary()
     end
   end

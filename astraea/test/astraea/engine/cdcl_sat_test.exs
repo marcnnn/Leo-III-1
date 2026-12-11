@@ -43,6 +43,17 @@ defmodule Astraea.Engine.CdclSatTest do
       assert {:unsat, _} = CdclSat.add_clause(solver, [-1])
     end
 
+    test "a clause added after its literals were refuted propagates at level 0" do
+      solver = CdclSat.new()
+      {:ok, solver} = CdclSat.add_clause(solver, [-1])
+      {:ok, solver} = CdclSat.add_clause(solver, [1, 2])
+      assert solver.values[2] == 1 and solver.trail_levels[2] == 0
+
+      {:ok, solver} = CdclSat.add_clause(CdclSat.new(), [-1])
+      {:ok, solver} = CdclSat.add_clause(solver, [-2])
+      assert {:unsat, _} = CdclSat.add_clause(solver, [1, 2])
+    end
+
     test "detects UNSAT on 2-variable contradictory set" do
       # (x1 or x2) and (-x1 or x2) and (x1 or -x2) and (-x1 or -x2) -> UNSAT
       solver = CdclSat.new()

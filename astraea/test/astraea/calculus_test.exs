@@ -394,7 +394,80 @@ defmodule Astraea.CalculusTest do
              Prover.prove_string(src, timeout_ms: 5_000, constraint_resolution: true)
 
     assert :paramod in kinds(steps)
-    assert {:saturated, _} = Prover.prove_string(src, timeout_ms: 5_000)
+
+    assert {:saturated, _} =
+             Prover.prove_string(src, timeout_ms: 5_000, constraint_resolution: false)
+  end
+
+  test "constraint resolution on equations with crossed disagreements (SYO505^1)" do
+    # `f a = g b` and `f b != g a` give `a != b` only if `a -> b` is applied to
+    # both atoms; extensionality then refutes `! [X]: a @ X = b @ X`.
+    src = """
+    thf(a_decl, type, a: $o > $o).
+    thf(b_decl, type, b: $o > $o).
+    thf(f_decl, type, f: ($o > $o) > $i).
+    thf(g_decl, type, g: ($o > $o) > $i).
+    thf(ax1, axiom, (f @ a) = (g @ b)).
+    thf(ax2, axiom, (f @ b) != (g @ a)).
+    thf(conj, conjecture, ? [X: $o]: ((a @ X) != (b @ X))).
+    """
+
+    assert {:proved, steps, _} =
+             Prover.prove_string(src, timeout_ms: 5_000, constraint_resolution: true)
+
+    assert :paramod in kinds(steps)
+
+    assert {:saturated, _} =
+             Prover.prove_string(src, timeout_ms: 5_000, constraint_resolution: false)
+  end
+
+  test "green paramodulation targets keep proofs that need ArgCong" do
+    # `f = g` must reach `f a` through ArgCong, since the prefix `f` of `f a` is
+    # not a green subterm.
+    src = """
+    thf(f_decl, type, f: $i > $i).
+    thf(g_decl, type, g: $i > $i).
+    thf(a_decl, type, a: $i).
+    thf(ax, axiom, f = g).
+    thf(conj, conjecture, (f @ a) = (g @ a)).
+    """
+
+    assert {:proved, _, _} = Prover.prove_string(src, timeout_ms: 5_000, green_targets: true)
+  end
+
+  test "delayed flex constraints keep countersatisfiable problems open" do
+    src = """
+    thf(p_decl, type, p: $i > $o).
+    thf(g_decl, type, g: $i > $i).
+    thf(a_decl, type, a: $i).
+    thf(b_decl, type, b: $i).
+    thf(ax, axiom, ! [F: $i > $i]: ~ (p @ (F @ a))).
+    thf(conj, conjecture, ~ (p @ (g @ b))).
+    """
+
+    assert {:proved, _, _} =
+             Prover.prove_string(src,
+               timeout_ms: 5_000,
+               constraint_resolution: true,
+               constraint_flex: true
+             )
+
+    bad = """
+    thf(p_decl, type, p: $i > $o).
+    thf(g_decl, type, g: $i > $i).
+    thf(a_decl, type, a: $i).
+    thf(ax, axiom, p @ (g @ a)).
+    thf(conj, conjecture, ! [F: $i > $i]: (p @ (F @ (g @ a)))).
+    """
+
+    refute match?(
+             {:proved, _, _},
+             Prover.prove_string(bad,
+               timeout_ms: 2_000,
+               constraint_resolution: true,
+               constraint_flex: true
+             )
+           )
   end
 
   test "primitive substitution plus search-time clausification" do
@@ -660,12 +733,18 @@ defmodule Astraea.CalculusTest do
       depth: 0
     }
 
-    assert {_arena, candidates} = SpecialInstances.candidates(arena, clause)
+    assert {arena, candidates} = SpecialInstances.candidates(arena, clause)
     cand_map = Map.new(candidates)
 
     assert length(cand_map[10]) == 2
     assert length(cand_map[11]) == 1
-    assert length(cand_map[12]) == 1
+
+    # `$choice` and `^ [P]: $choice @ (^ [x]: ~ (P @ x))` (Leo-III)
+    assert [eps, neg_eps] = cand_map[12]
+    assert Arena.type_of(arena, eps) == choice_ty
+    assert Arena.type_of(arena, neg_eps) == choice_ty
+    assert {_lam, _, _, ^io, body} = Arena.get_node(arena, neg_eps)
+    assert {_app, _, _, ^eps, _compl} = Arena.get_node(arena, body)
   end
 
   test "argument congruence detects functional equalities and kernel verifies :cong" do

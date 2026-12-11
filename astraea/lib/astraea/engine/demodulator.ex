@@ -107,42 +107,75 @@ defmodule Astraea.Engine.Demodulator do
   @spec find_redex(Arena.t(), DiscriminationTree.t(), map()) ::
           {:ok, Arena.t(), map()} | {:none, Arena.t()}
   def find_redex(%Arena{} = arena, index, item) do
-    Enum.reduce_while(item.lits, {:none, arena}, fn {_pol, atom} = lit, {:none, ar} ->
+    case find_redex(arena, index, item, MapSet.new()) do
+      {:ok, arena, redex, _dead} -> {:ok, arena, redex}
+      {:none, arena, _dead} -> {:none, arena}
+    end
+  end
+
+  @doc """
+  `find_redex/3` that skips the subterms in `dead` and returns `dead` extended by
+  the subterms no rule of `index` rewrites, whatever clause they occur in (no
+  match, or the instance is not smaller). Valid as long as no rule is added.
+  """
+  @spec find_redex(Arena.t(), DiscriminationTree.t(), map(), MapSet.t()) ::
+          {:ok, Arena.t(), map(), MapSet.t()} | {:none, Arena.t(), MapSet.t()}
+  def find_redex(%Arena{} = arena, index, item, dead) do
+    Enum.reduce_while(item.lits, {:none, arena, dead}, fn {_pol, atom} = lit, {:none, ar, dead} ->
       ar
       |> redex_positions(atom)
-      |> Enum.reduce_while({:none, ar}, fn sub, {:none, ar} ->
-        case rewrite_at(ar, index, item, lit, sub) do
-          {:ok, _, _} = found -> {:halt, found}
-          none -> {:cont, none}
+      |> Enum.reduce_while({:none, ar, dead}, fn sub, {:none, ar, dead} = acc ->
+        if MapSet.member?(dead, sub) do
+          {:cont, acc}
+        else
+          case rewrite_at(ar, index, item, lit, sub) do
+            {:ok, ar, redex} -> {:halt, {:ok, ar, redex, dead}}
+            {:none, ar, :dead} -> {:cont, {:none, ar, MapSet.put(dead, sub)}}
+            {:none, ar, :live} -> {:cont, {:none, ar, dead}}
+          end
         end
       end)
       |> case do
-        {:ok, _, _} = found -> {:halt, found}
+        {:ok, _, _, _} = found -> {:halt, found}
         none -> {:cont, none}
       end
     end)
   end
 
+  # `{:none, arena, :dead}` when every candidate rule fails for a reason that does
+  # not depend on the clause or literal (`find_redex/4`), else `:live`.
   defp rewrite_at(arena, index, item, lit, sub) do
     index
     |> DiscriminationTree.lookup(arena, :rule, sub)
-    |> Enum.reduce_while({:none, arena}, fn rule, {:none, ar} ->
+    |> Enum.reduce_while({:none, arena, :dead}, fn rule, {:none, ar, status} ->
       is_bool_rule = Map.get(rule, :kind) in [:pos_bool, :neg_bool]
       ord = Map.get(rule, :ordering, :kbo)
 
-      with true <- rule.id != item.id,
-           true <- not is_bool_rule or sub != elem(lit, 1),
+      with {:clause, true} <- {:clause, rule.id != item.id},
+           {:clause, true} <- {:clause, guards_within?(rule.item, item)},
+           {:clause, true} <- {:clause, not is_bool_rule or sub != elem(lit, 1)},
            {:ok, subst} <- Arena.match_pattern(ar, rule.lhs, sub),
            true <- idempotent?(ar, subst),
            {ar, to} = Arena.subst_fvar(ar, rule.rhs, subst),
            true <- is_bool_rule or Ordering.compare_terms(ar, sub, to, ord) == :gt,
-           true <- is_bool_rule or side_condition?(ar, lit, sub, to, subst, ord) do
+           {:clause, true} <-
+             {:clause, is_bool_rule or side_condition?(ar, lit, sub, to, subst, ord)} do
         {:halt, {:ok, ar, %{rule: rule, subst: subst, lit: lit, from: sub, to: to}}}
       else
-        _ -> {:cont, {:none, ar}}
+        {:clause, false} -> {:cont, {:none, ar, :live}}
+        _ -> {:cont, {:none, ar, status}}
       end
     end)
   end
+
+  # A rule may only rewrite a clause that holds under at least its AVATAR guards:
+  # once the rule's guards are refuted, the rewritten clause would be lost.
+  defp guards_within?(rule_item, item),
+    do:
+      MapSet.subset?(
+        Map.get(rule_item, :guards, MapSet.new()),
+        Map.get(item, :guards, MapSet.new())
+      )
 
   defp side_condition?(arena, {:pos, atom}, sub, to, subst, ord) do
     case Arena.get_node(arena, atom) do

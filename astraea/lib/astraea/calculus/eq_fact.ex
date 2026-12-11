@@ -29,7 +29,10 @@ defmodule Astraea.Calculus.EqFact do
   Returns a list of `{eq1_id, eq2_id, side1, side2, rem1, rem2}`.
   """
   @spec candidate_pairs(Arena.t(), map()) ::
-          [{Arena.term_id(), Arena.term_id(), Arena.term_id(), Arena.term_id(), Arena.term_id(), Arena.term_id()}]
+          [
+            {Arena.term_id(), Arena.term_id(), Arena.term_id(), Arena.term_id(), Arena.term_id(),
+             Arena.term_id()}
+          ]
   def candidate_pairs(%Arena{} = arena, clause_item) do
     pos_eqs =
       Enum.flat_map(clause_item.lits, fn

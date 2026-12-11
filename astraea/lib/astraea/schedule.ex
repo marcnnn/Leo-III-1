@@ -45,6 +45,21 @@ defmodule Astraea.Schedule do
   # Leo-III's `Configuration.DEFAULT_UNIFICATIONDEPTH`.
   @leo3_uni_depth 8
 
+  # One-core runs up to `@short_limit_ms` use a sequence of equal slices fitted on
+  # per-strategy Dev results (`scripts/schedule_fit.py`, 5-fold cross-validated,
+  # Entry 020): two strategies below `@short_split_ms`, six above.
+  @short_limit_ms 15_000
+  @short_split_ms 4_000
+  @short_two [:inline_prim_subst, :broad_deep_unify]
+  @short_six [
+    :inline_prim_subst,
+    :eval_reflection,
+    :broad_deep_unify,
+    :tight_neg_select,
+    :wide_sine_weight,
+    :induction
+  ]
+
   # Iteration limits of the deeper strategies after the first slice.
   @deep_iterations 2_000
   @deeper_iterations 10_000
@@ -205,8 +220,9 @@ defmodule Astraea.Schedule do
   Plans the slices for `timeout_ms` on `cores` cores (see the moduledoc). The
   slice times sum to at most `timeout_ms`.
   """
-  @spec build(non_neg_integer(), pos_integer(), [strategy()]) :: [slice()]
-  def build(timeout_ms, cores, strategies \\ strategies()) when cores >= 1 do
+  @spec build(non_neg_integer(), pos_integer(), [strategy()], pos_integer()) :: [slice()]
+  def build(timeout_ms, cores, strategies \\ strategies(), min_slice_ms \\ @min_slice_ms)
+      when cores >= 1 do
     groups =
       strategies
       |> Enum.chunk_every(cores)
@@ -214,7 +230,7 @@ defmodule Astraea.Schedule do
 
     {fitting, remaining} =
       Enum.reduce_while(groups, {[], timeout_ms}, fn {group, weight}, {acc, left} ->
-        ms = round(weight * @min_slice_ms)
+        ms = round(weight * min_slice_ms)
 
         if ms <= left,
           do: {:cont, {[{group, weight, ms} | acc], left - ms}},
@@ -272,25 +288,40 @@ defmodule Astraea.Schedule do
     cores = Keyword.get_lazy(opts, :cores, &System.schedulers_online/0)
     overrides = Keyword.get(opts, :strategy_overrides, [])
 
+    {strategies, min_slice_ms} =
+      case Keyword.fetch(opts, :schedule_strategies) do
+        {:ok, strategies} -> {strategies, @min_slice_ms}
+        :error -> default_schedule(timeout_ms, cores)
+      end
+
     strategies =
-      opts
-      |> Keyword.get_lazy(:schedule_strategies, &strategies/0)
-      |> Enum.map(fn strat -> %{strat | opts: Keyword.merge(strat.opts, overrides)} end)
+      Enum.map(strategies, fn strat -> %{strat | opts: Keyword.merge(strat.opts, overrides)} end)
 
     deadline = System.monotonic_time(:millisecond) + timeout_ms
-    run(lowered, strategies, cores, deadline, opts, nil)
+    run(lowered, strategies, cores, deadline, Keyword.put(opts, :min_slice_ms, min_slice_ms), nil)
   end
+
+  # The strategy list and slice unit when none is given: the fitted short sequence
+  # for one core and a short limit, else `strategies/0` in slices of `@min_slice_ms`.
+  defp default_schedule(timeout_ms, 1) when timeout_ms <= @short_limit_ms do
+    names = if timeout_ms < @short_split_ms, do: @short_two, else: @short_six
+    wide = Map.new(Portfolio.wide_strategies(18))
+    short = for name <- names, do: %{name: name, share: 1, opts: Map.fetch!(wide, name)}
+    {short, max(div(timeout_ms, length(short)), 1)}
+  end
+
+  defp default_schedule(_timeout_ms, _cores), do: {strategies(), @min_slice_ms}
 
   defp run(_lowered, [], _cores, _deadline, _opts, best), do: finish(best)
 
   defp run(lowered, strategies, cores, deadline, opts, best) do
     left = deadline - System.monotonic_time(:millisecond)
 
-    case build(max(left, 0), cores, strategies) do
+    case build(max(left, 0), cores, strategies, Keyword.fetch!(opts, :min_slice_ms)) do
       [%{timeout_ms: ms} = slice | _] when ms > 0 ->
         slice_opts =
           opts
-          |> Keyword.drop([:schedule_strategies, :strategy_overrides, :cores])
+          |> Keyword.drop([:schedule_strategies, :strategy_overrides, :cores, :min_slice_ms])
           |> Keyword.merge(strategies: slice.strategies, timeout_ms: ms)
 
         result = Portfolio.prove_lowered(lowered, slice_opts)

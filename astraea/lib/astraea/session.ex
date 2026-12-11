@@ -101,6 +101,7 @@ defmodule Astraea.Session do
               |> Enum.filter(&(MapSet.size(&1) == 1))
               |> Enum.map(fn c ->
                 [{pol, atom_id}] = MapSet.to_list(c)
+
                 {is_eq, l, r} =
                   if pol == :pos do
                     case Arena.get_node(arena, atom_id) do
@@ -136,7 +137,8 @@ defmodule Astraea.Session do
                 opts: merged_opts
             }
 
-            {:reply, {:ok, %{background_clauses: length(clauses), demod_rules: demod.count}}, new_state}
+            {:reply, {:ok, %{background_clauses: length(clauses), demod_rules: demod.count}},
+             new_state}
 
           {:error, reason} ->
             {:reply, {:error, {:lower_failed, reason}}, state}
@@ -201,7 +203,11 @@ defmodule Astraea.Session do
                       {s, inserted}
 
                     _ ->
-                      {%{state | queries_proved: state.queries_proved + 1, verified_proved: state.verified_proved + 1}, 0}
+                      {%{
+                         state
+                         | queries_proved: state.queries_proved + 1,
+                           verified_proved: state.verified_proved + 1
+                       }, 0}
                   end
 
                 reply = {
@@ -237,6 +243,7 @@ defmodule Astraea.Session do
 
               other ->
                 szs = Portfolio.szs_status(other)
+
                 new_state =
                   if szs in [:theorem, :unsatisfiable] do
                     %{state | queries_proved: state.queries_proved + 1}
@@ -370,7 +377,9 @@ defmodule Astraea.Session do
           state.theory_source <> "\n" <> goal_content
 
         true ->
-          state.theory_source <> "\n% --- ACCUMULATED SOUND THEORY RULES ---\n" <> cached_axioms <> "\n" <> goal_content
+          state.theory_source <>
+            "\n% --- ACCUMULATED SOUND THEORY RULES ---\n" <>
+            cached_axioms <> "\n" <> goal_content
       end
 
     {:ok, augmented}

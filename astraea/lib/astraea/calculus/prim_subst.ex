@@ -96,11 +96,12 @@ defmodule Astraea.Calculus.PrimSubst do
                   Arena.mk_app(a, f, arg)
                 end)
 
-              {_ar, val} = Astraea.Evaluator.eval(ar, app_term, %{}, opts)
+              # `val` may be a term that only the arena returned by `eval/4` holds
+              {ar, val} = Astraea.Evaluator.eval(ar, app_term, %{}, opts)
 
               case pol do
-                :pos -> not Astraea.Evaluator.is_false?(arena, val)
-                :neg -> not Astraea.Evaluator.is_true?(arena, val)
+                :pos -> not Astraea.Evaluator.is_false?(ar, val)
+                :neg -> not Astraea.Evaluator.is_true?(ar, val)
               end
 
             :error ->

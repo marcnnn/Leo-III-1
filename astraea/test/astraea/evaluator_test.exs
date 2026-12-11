@@ -106,7 +106,10 @@ defmodule Astraea.EvaluatorTest do
 
     test "S combinator: S f g x -> (f x) (g x)", %{arena: arena, f: f, c: c} do
       {arena, h} = Arena.mk_const(arena, "h", {:arrow, :i, {:arrow, :i, :i}})
-      ty_s = {:arrow, {:arrow, :i, {:arrow, :i, :i}}, {:arrow, {:arrow, :i, :i}, {:arrow, :i, :i}}}
+
+      ty_s =
+        {:arrow, {:arrow, :i, {:arrow, :i, :i}}, {:arrow, {:arrow, :i, :i}, {:arrow, :i, :i}}}
+
       {arena, comb_s} = Arena.mk_comb(arena, :s, ty_s)
 
       {arena, app1} = Arena.mk_app(arena, comb_s, h)
@@ -244,6 +247,7 @@ defmodule Astraea.EvaluatorTest do
       assert Evaluator.filter_candidate_lambda(arena, cand_always_true, examples) == false
     end
   end
+
   describe "reduction count metric and determinism" do
     test "reduction step budget stops evaluation deterministically", %{arena: arena, c: c} do
       # Set up an evaluation with a tiny budget of 0 steps
@@ -280,6 +284,7 @@ defmodule Astraea.EvaluatorTest do
       # Axiom 1: {pos: $false}
       # Eval 2: evaluates {pos: $false} to {} (empty clause)
       clause1 = MapSet.new([{:pos, f}])
+
       steps = [
         {:axiom, 1, clause1},
         {:eval, 2, 1, MapSet.new()}

@@ -25,7 +25,9 @@ defmodule Astraea.Calculus.Avatar do
   Ground literals (with zero free variables) each form their own distinct component.
   Returns a list of literal sets (MapSets).
   """
-  @spec components(Arena.t(), MapSet.t(ProofChecker.literal())) :: [MapSet.t(ProofChecker.literal())]
+  @spec components(Arena.t(), MapSet.t(ProofChecker.literal())) :: [
+          MapSet.t(ProofChecker.literal())
+        ]
   def components(%Arena{} = arena, lits) do
     lit_list = MapSet.to_list(lits)
 
@@ -102,23 +104,29 @@ defmodule Astraea.Calculus.Avatar do
   @doc """
   Reconstructs a propositional resolution refutation from an unsatisfiable set of propositional clauses.
   Takes `clauses_map` (%{step_id => MapSet.t(literal())}) and `next_id`.
-  Returns `{:ok, steps, empty_id}` or `:error`.
+  Returns `{:ok, steps, empty_id}` or `:error`, also when more than
+  `@max_resolvents` resolvents would be needed (variable elimination can blow up
+  exponentially; the prover then keeps searching with the refutation unchecked).
   """
   @spec resolve_propositional_unsat(
           %{pos_integer() => MapSet.t(ProofChecker.literal())},
           pos_integer()
         ) :: {:ok, [ProofChecker.step()], pos_integer()} | :error
+  @max_resolvents 20_000
+
   def resolve_propositional_unsat(clauses_map, next_id) do
     case Enum.find(clauses_map, fn {_id, lits} -> MapSet.size(lits) == 0 end) do
       {empty_id, _} ->
         {:ok, [], empty_id}
 
       nil ->
-        do_prop_resolve(clauses_map, next_id, [])
+        do_prop_resolve(clauses_map, next_id, [], next_id + @max_resolvents)
     end
   end
 
-  defp do_prop_resolve(clauses, next_id, steps_acc) do
+  defp do_prop_resolve(_clauses, next_id, _steps_acc, stop) when next_id >= stop, do: :error
+
+  defp do_prop_resolve(clauses, next_id, steps_acc, stop) do
     case Enum.find(clauses, fn {_id, lits} -> MapSet.size(lits) == 0 end) do
       {empty_id, _} ->
         {:ok, Enum.reverse(steps_acc), empty_id}
@@ -183,18 +191,20 @@ defmodule Astraea.Calculus.Avatar do
                   do_prop_resolve(
                     Map.put(clauses, next_id, resolvent),
                     next_id + 1,
-                    [step | steps_acc]
+                    [step | steps_acc],
+                    stop
                   )
                 end
 
               nil ->
-                general_prop_resolve(clauses, next_id, steps_acc)
+                general_prop_resolve(clauses, next_id, steps_acc, stop)
             end
         end
     end
   end
 
-  defp general_prop_resolve(clauses, next_id, steps_acc) do
+  # Davis-Putnam elimination of the atom with the fewest resolvents.
+  defp general_prop_resolve(clauses, next_id, steps_acc, stop) do
     pos_atoms =
       Enum.reduce(clauses, MapSet.new(), fn {_id, lits}, acc ->
         Enum.reduce(lits, acc, fn
@@ -213,7 +223,22 @@ defmodule Astraea.Calculus.Avatar do
 
     pivot_atoms = MapSet.intersection(pos_atoms, neg_atoms)
 
-    case Enum.at(pivot_atoms, 0) do
+    occurrences =
+      Enum.reduce(clauses, %{}, fn {_id, lits}, acc ->
+        Enum.reduce(lits, acc, fn lit, a -> Map.update(a, lit, 1, &(&1 + 1)) end)
+      end)
+
+    best_pivot =
+      if MapSet.size(pivot_atoms) == 0,
+        do: nil,
+        else:
+          Enum.min_by(pivot_atoms, fn a ->
+            Map.get(occurrences, {:pos, a}, 0) * Map.get(occurrences, {:neg, a}, 0)
+          end)
+
+    known = MapSet.new(clauses, &elem(&1, 1))
+
+    case best_pivot do
       nil ->
         :error
 
@@ -226,44 +251,54 @@ defmodule Astraea.Calculus.Avatar do
 
         pairs = for p <- pos_clauses, n <- neg_clauses, do: {p, n}
 
-        {new_clauses, new_steps, next_id_acc, finished} =
+        {new_clauses, new_steps, next_id_acc, finished, _known} =
           Enum.reduce_while(
             pairs,
-            {clauses, steps_acc, next_id, nil},
-            fn {{p_id, p_lits}, {n_id, n_lits}}, {cls, acc, nid, _} ->
+            {clauses, steps_acc, next_id, nil, known},
+            fn {{p_id, p_lits}, {n_id, n_lits}}, {cls, acc, nid, _, kn} ->
               res =
                 MapSet.union(
                   MapSet.delete(p_lits, {:pos, pivot}),
                   MapSet.delete(n_lits, {:neg, pivot})
                 )
 
-              if tautology?(res) or Enum.any?(cls, fn {_id, l} -> l == res end) do
-                {:cont, {cls, acc, nid, nil}}
-              else
-                step = {:resolve, nid, p_id, n_id, {:pos, pivot}}
+              cond do
+                nid >= stop ->
+                  {:halt, {cls, acc, nid, :budget, kn}}
 
-                if MapSet.size(res) == 0 do
-                  {:halt, {cls, [step | acc], nid, :done}}
-                else
-                  {:cont, {Map.put(cls, nid, res), [step | acc], nid + 1, nil}}
-                end
+                tautology?(res) or MapSet.member?(kn, res) ->
+                  {:cont, {cls, acc, nid, nil, kn}}
+
+                true ->
+                  step = {:resolve, nid, p_id, n_id, {:pos, pivot}}
+
+                  if MapSet.size(res) == 0 do
+                    {:halt, {cls, [step | acc], nid, :done, kn}}
+                  else
+                    {:cont,
+                     {Map.put(cls, nid, res), [step | acc], nid + 1, nil, MapSet.put(kn, res)}}
+                  end
               end
             end
           )
 
-        if finished == :done do
-          {:ok, Enum.reverse(new_steps), next_id_acc}
-        else
-          remaining =
-            new_clauses
-            |> Enum.reject(fn {_id, lits} ->
-              MapSet.member?(lits, {:pos, pivot}) or MapSet.member?(lits, {:neg, pivot})
-            end)
-            |> Map.new()
-
-          do_prop_resolve(remaining, next_id_acc, new_steps)
+        case finished do
+          :done -> {:ok, Enum.reverse(new_steps), next_id_acc}
+          :budget -> :error
+          nil -> eliminate(new_clauses, pivot, next_id_acc, new_steps, stop)
         end
     end
+  end
+
+  defp eliminate(new_clauses, pivot, next_id_acc, new_steps, stop) do
+    remaining =
+      new_clauses
+      |> Enum.reject(fn {_id, lits} ->
+        MapSet.member?(lits, {:pos, pivot}) or MapSet.member?(lits, {:neg, pivot})
+      end)
+      |> Map.new()
+
+    do_prop_resolve(remaining, next_id_acc, new_steps, stop)
   end
 
   defp flip_pol(:pos), do: :neg

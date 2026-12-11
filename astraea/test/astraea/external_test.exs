@@ -258,12 +258,14 @@ defmodule Astraea.ExternalTest do
         ~s|fof(1, axiom, q(a), file("/tmp/test.p", "ax_q")).|,
         ~s|cnf(2, plain, $false, file("in.p", "c5")).|
       ]
+
       assert Reconstruct.core_names(proof_double_quotes) == MapSet.new(["ax_q", "c5"])
 
       proof_axioms = [
         "thf(my_ax1, axiom, (p @ a), input).",
         "cnf(my_ax2, axiom, q(b))."
       ]
+
       assert Reconstruct.core_names(proof_axioms) == MapSet.new(["my_ax1", "my_ax2"])
 
       proof_plain = [
@@ -271,6 +273,7 @@ defmodule Astraea.ExternalTest do
         "\"ax_bar\"",
         "'ax_baz'"
       ]
+
       assert Reconstruct.core_names(proof_plain) == MapSet.new(["ax_foo", "ax_bar", "ax_baz"])
     end
 
@@ -283,7 +286,9 @@ defmodule Astraea.ExternalTest do
         {:axiom, 2, MapSet.new([{:neg, p}])}
       ]
 
-      assert {:ok, steps} = Astraea.External.Replay.micro_prove(arena, parent_steps, MapSet.new([]))
+      assert {:ok, steps} =
+               Astraea.External.Replay.micro_prove(arena, parent_steps, MapSet.new([]))
+
       assert :ok == ProofChecker.verify_refutation(arena, steps)
     end
 
@@ -372,6 +377,91 @@ defmodule Astraea.ExternalTest do
 
       assert stats.prover == :oracle
       assert stats.szs_status == :unsatisfiable
+    end
+
+    test "every call gets the whole input, like Leo-III's initialProblem union processed",
+         %{dir: dir} do
+      # Without passive clauses in the snapshot, the first call (iteration 0, no
+      # active clauses yet) would only see the unit clauses, not `ax_step`.
+      spec =
+        fake_prover(dir, :recorder, """
+        cp "$1" #{dir}/call_$(date +%s%N).p
+        echo "% SZS status GaveUp"
+        """)
+
+      {:ok, lowered} = TptpLower.from_string(@open_src)
+
+      Prover.prove_lowered(lowered,
+        cooperate: [{:recorder, spec: spec, tmp_dir: dir}],
+        cooperate_interval: 0,
+        cooperate_max_clauses: 0,
+        max_iterations: 100_000,
+        timeout_ms: 800
+      )
+
+      assert [first | _] = dir |> Path.join("call_*.p") |> Path.wildcard() |> Enum.sort()
+
+      clauses =
+        first |> File.read!() |> String.split("\n") |> Enum.filter(&(&1 =~ ~r/^thf\(c\d+/))
+
+      assert Enum.any?(clauses, &(&1 =~ ~r/\bf\b/))
+    end
+
+    test "the input goes out as the formulas before the CNF, the conjecture as negated_conjecture",
+         %{dir: dir} do
+      spec =
+        fake_prover(
+          dir,
+          :recorder,
+          """
+          cp "$1" #{dir}/call_$(date +%s%N).p
+          echo "% SZS status GaveUp"
+          """,
+          [:tff]
+        )
+
+      {:ok, lowered} = TptpLower.from_string(@thm_src)
+
+      first_call = fn input ->
+        Enum.each(Path.wildcard(Path.join(dir, "call_*.p")), &File.rm!/1)
+
+        Prover.prove_lowered(lowered,
+          cooperate: [{:recorder, spec: spec, tmp_dir: dir}],
+          cooperate_input: input,
+          cooperate_interval: 0,
+          max_iterations: 0,
+          timeout_ms: 800
+        )
+
+        dir |> Path.join("call_*.p") |> Path.wildcard() |> Enum.sort() |> hd() |> File.read!()
+      end
+
+      # Leo-III's `initialProblem`: `ax_cond_id` keeps its quantifier and implication.
+      formulas = first_call.(:formulas)
+      assert formulas =~ ~r/^tff\(c\d+, negated_conjecture, \(~/m
+      assert formulas =~ ~r/^tff\(c\d+, axiom, \(! \[B0: \$i\]/m
+
+      refute first_call.(:clauses) =~ "negated_conjecture"
+    end
+
+    test "a refutation citing the formulas is re-proved from the input clauses",
+         %{dir: dir} do
+      spec = fake_prover(dir, :cited, @cite_all_clauses, [:tff])
+      {:ok, lowered} = TptpLower.from_string(@thm_src)
+      {_arena, clauses} = Clausifier.clausify(lowered)
+
+      # No iterations, so the reconstruction cannot finish either. Every formula sent
+      # is cited; in the core they are replaced by the input clauses.
+      assert {_, %{external_calls: [call]}} =
+               Prover.prove_lowered(lowered,
+                 cooperate: [{:cited, spec: spec, tmp_dir: dir}],
+                 cooperate_interval: 0,
+                 max_iterations: 0,
+                 timeout_ms: 2_000
+               )
+
+      assert call.core_size >= length(clauses)
+      assert call.core_size < call.clauses_sent
     end
 
     test "external calls still running at the end of the search are killed", %{dir: dir} do

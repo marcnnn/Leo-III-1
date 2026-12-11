@@ -43,7 +43,12 @@ defmodule Astraea.Session.Lineage do
   @spec harvest_theory_lemmas(Arena.t(), [ProofChecker.step()], TptpLower.t(), MapSet.t() | nil) ::
           {:ok, [lemma()], %{total_derived: non_neg_integer(), conj_dependent: non_neg_integer()}}
           | {:error, term()}
-  def harvest_theory_lemmas(%Arena{} = arena, steps, %TptpLower{} = lowered, allowed_symbols \\ nil)
+  def harvest_theory_lemmas(
+        %Arena{} = arena,
+        steps,
+        %TptpLower{} = lowered,
+        allowed_symbols \\ nil
+      )
       when is_list(steps) do
     # 1. Compute keys of conjecture clauses (clausifying ONLY the 1-2 conjectures, instantaneous!)
     conj_keys =
@@ -181,16 +186,30 @@ defmodule Astraea.Session.Lineage do
 
       parent_ids =
         case Map.get(steps_map, id) do
-          nil -> []
-          {:axiom, ^id, _} -> []
-          {:resolve, ^id, p1, p2, _, _} -> [p1, p2]
-          {:paramod, ^id, p1, p2, _, _} -> [p1, p2]
-          {:avatar_split, ^id, p, _} -> [p]
-          {:avatar_assert, ^id, p, _} -> [p]
+          nil ->
+            []
+
+          {:axiom, ^id, _} ->
+            []
+
+          {:resolve, ^id, p1, p2, _, _} ->
+            [p1, p2]
+
+          {:paramod, ^id, p1, p2, _, _} ->
+            [p1, p2]
+
+          {:avatar_split, ^id, p, _} ->
+            [p]
+
+          {:avatar_assert, ^id, p, _} ->
+            [p]
+
           tuple when is_tuple(tuple) and tuple_size(tuple) >= 3 ->
             p = elem(tuple, 2)
             if is_integer(p), do: [p], else: []
-          _ -> []
+
+          _ ->
+            []
         end
 
       collect_ancestors(steps_map, parent_ids ++ rest, new_visited)

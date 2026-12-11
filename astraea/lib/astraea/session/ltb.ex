@@ -215,9 +215,17 @@ defmodule Astraea.Session.Ltb do
       {:ok, files} ->
         pattern_match =
           case format do
-            :thf -> fn f -> String.starts_with?(f, "ITP2") and String.contains?(f, "^") end
-            :tff -> fn f -> String.starts_with?(f, "ITP2") and String.contains?(f, "_") end
-            :all -> fn f -> String.starts_with?(f, "ITP2") and (String.contains?(f, "^") or String.contains?(f, "_")) end
+            :thf ->
+              fn f -> String.starts_with?(f, "ITP2") and String.contains?(f, "^") end
+
+            :tff ->
+              fn f -> String.starts_with?(f, "ITP2") and String.contains?(f, "_") end
+
+            :all ->
+              fn f ->
+                String.starts_with?(f, "ITP2") and
+                  (String.contains?(f, "^") or String.contains?(f, "_"))
+              end
           end
 
         vbt_files =
@@ -380,17 +388,21 @@ defmodule Astraea.Session.Ltb do
         case Jason.decode(json) do
           {:ok, %{"completed" => completed} = full} ->
             stats = Map.get(full, "stats")
+
             converted =
               Map.new(completed, fn {k, v} ->
                 szs_atom = String.to_existing_atom(Map.get(v, "szs", "unknown"))
-                {k, %{
-                  szs: szs_atom,
-                  duration_ms: Map.get(v, "duration_ms", 0),
-                  proof_length: Map.get(v, "proof_length", 0),
-                  winning_strategy: Map.get(v, "winning_strategy", "unknown"),
-                  verified: Map.get(v, "verified", false)
-                }}
+
+                {k,
+                 %{
+                   szs: szs_atom,
+                   duration_ms: Map.get(v, "duration_ms", 0),
+                   proof_length: Map.get(v, "proof_length", 0),
+                   winning_strategy: Map.get(v, "winning_strategy", "unknown"),
+                   verified: Map.get(v, "verified", false)
+                 }}
               end)
+
             {converted, stats}
 
           _ ->
@@ -407,13 +419,14 @@ defmodule Astraea.Session.Ltb do
 
     serializable =
       Map.new(results_map, fn {k, v} ->
-        {k, %{
-          "szs" => Atom.to_string(Map.get(v, :szs, :unknown)),
-          "duration_ms" => Map.get(v, :duration_ms, 0),
-          "proof_length" => Map.get(v, :proof_length, 0),
-          "winning_strategy" => inspect(Map.get(v, :winning_strategy, :unknown)),
-          "verified" => Map.get(v, :verified, false)
-        }}
+        {k,
+         %{
+           "szs" => Atom.to_string(Map.get(v, :szs, :unknown)),
+           "duration_ms" => Map.get(v, :duration_ms, 0),
+           "proof_length" => Map.get(v, :proof_length, 0),
+           "winning_strategy" => inspect(Map.get(v, :winning_strategy, :unknown)),
+           "verified" => Map.get(v, :verified, false)
+         }}
       end)
 
     payload = %{

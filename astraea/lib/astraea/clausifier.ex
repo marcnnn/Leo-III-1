@@ -62,6 +62,7 @@ defmodule Astraea.Clausifier do
   """
 
   alias Astraea.{Arena, ProblemStatistics, ProofChecker, RelevanceFilter, Sine, TptpLower}
+  alias Astraea.Engine.PremiseModel
 
   # Node tags (u8) matching `Astraea.Arena`
   @tag_const 1
@@ -77,6 +78,11 @@ defmodule Astraea.Clausifier do
   @max_cnf_clauses_per_formula 64
   @max_bool_quant_splits 4
   @max_ext_depth 3
+
+  # Bounded definition unfolding (`bound_unfolding/3`): `preprocess_formula/4` inlines
+  # 4 passes of depth 6.
+  @max_unfolded_size 10_000
+  @max_unfold_depth 24
 
   # Leo-III `Configuration.RENAMING_THRESHHOLD` default (`CNFControl.cnf2` passes 0)
   @default_renaming_threshold 0
@@ -138,21 +144,24 @@ defmodule Astraea.Clausifier do
   @spec clausify_with_info(TptpLower.t(), keyword()) ::
           {Arena.t(), [ProofChecker.clause()], info()}
   def clausify_with_info(%TptpLower{} = lowered, opts \\ []) do
-    arena = lowered.arena
     sine_limit = Keyword.get(opts, :sine_limit, 55)
     inline_bridges = Keyword.get(opts, :inline_bridges, false)
     andrews_eq = Keyword.get(opts, :andrews_eq, true)
     relevance_filter = Keyword.get(opts, :relevance_filter)
     sine = Keyword.get(opts, :sine)
 
-    # 1. Extract constant definitions `c = rhs` and inline across axioms & conjectures
-    {arena, def_map, defined_names} = extract_definitions(arena, lowered.axioms)
+    {arena, def_map, raw_axioms} = prepare_axioms(lowered, opts)
 
-    raw_axioms =
-      lowered.axioms
-      |> Enum.reject(fn {name, role, _id} ->
-        role == "definition" and MapSet.member?(defined_names, name)
-      end)
+    # With a premise model, all axioms are ranked once: the ranking replaces the
+    # SInE order and gives every axiom a level for the prover's `:level` queue.
+    ranking =
+      case {premise_model(opts), lowered.conjectures} do
+        {nil, _} -> nil
+        {_, []} -> nil
+        {model, conjs} -> premise_ranking(arena, raw_axioms, conjs, model)
+      end
+
+    axiom_levels = premise_levels(ranking)
 
     # 2. Apply Leo-III's SInE or the relevance filter if requested (in that order,
     #    as Leo-III's `--sine` wins), else SInE if large theory (> sine_limit
@@ -178,7 +187,7 @@ defmodule Astraea.Clausifier do
           )
 
         is_integer(sine_limit) and length(raw_axioms) > sine_limit and lowered.conjectures != [] ->
-          sine_filter(arena, raw_axioms, lowered.conjectures, sine_limit)
+          sine_filter(arena, raw_axioms, lowered.conjectures, sine_limit, ranking)
 
         true ->
           raw_axioms
@@ -210,10 +219,17 @@ defmodule Astraea.Clausifier do
     # 3. Preprocess (multi-pass inline definitions -> beta-eta norm -> rewrite Leibniz equality)
     eqs = {Keyword.get(opts, :leibniz_eq, true), andrews_eq}
 
-    {arena, prep_axioms} =
-      Enum.reduce(selected_axioms, {arena, []}, fn {_name, role, term_id}, {ar, acc} ->
+    {arena, prep_axioms, term_levels} =
+      Enum.reduce(selected_axioms, {arena, [], %{}}, fn {name, role, term_id}, {ar, acc, lv} ->
         {ar, norm_id} = preprocess_formula(ar, term_id, def_map, eqs)
-        {ar, [{role, norm_id} | acc]}
+
+        lv =
+          case Map.fetch(axiom_levels, name) do
+            {:ok, level} -> Map.update(lv, norm_id, level, &min(&1, level))
+            :error -> lv
+          end
+
+        {ar, [{role, norm_id} | acc], lv}
       end)
 
     {arena, prep_conjs} =
@@ -236,19 +252,45 @@ defmodule Astraea.Clausifier do
       cnf_truncated: 0
     }
 
+    # Clauses of the conjectures and `negated_conjecture` formulas are recorded as
+    # `info.goal_clauses` (the set of support of `Astraea.Prover`).
     {arena, next_fvar, ax_clauses, st} =
-      Enum.reduce(Enum.reverse(prep_axioms), {arena, 1, [], st}, fn {_role, term_id},
-                                                                    {ar, fvar, acc, st} ->
-        {ar, fvar, cls, st} = formula_to_clauses(ar, term_id, :pos, fvar, st)
-        {ar, fvar, acc ++ cls, st}
-      end)
+      Enum.reduce(
+        Enum.reverse(prep_axioms),
+        {arena, 1, [], Map.merge(st, %{goal: [], levels: %{}, cnf_of: %{}})},
+        fn {role, term_id}, {ar, fvar, acc, st} ->
+          {ar, fvar, cls, st} = formula_to_clauses(ar, term_id, :pos, fvar, st)
+          st = put_cnf(st, {:pos, term_id}, cls)
+          st = if role == "negated_conjecture", do: %{st | goal: cls ++ st.goal}, else: st
+
+          st =
+            case Map.fetch(term_levels, term_id) do
+              {:ok, level} ->
+                %{
+                  st
+                  | levels:
+                      Enum.reduce(
+                        cls,
+                        st.levels,
+                        &Map.update(&2, &1, level, fn l -> min(l, level) end)
+                      )
+                }
+
+              :error ->
+                st
+            end
+
+          {ar, fvar, acc ++ cls, st}
+        end
+      )
 
     {arena, next_fvar, all_clauses, st} =
       Enum.reduce(Enum.reverse(prep_conjs), {arena, next_fvar, ax_clauses, st}, fn term_id,
                                                                                    {ar, fvar, acc,
                                                                                     st} ->
         {ar, fvar, cls, st} = formula_to_clauses(ar, term_id, :neg, fvar, st)
-        {ar, fvar, acc ++ cls, st}
+        st = put_cnf(st, {:neg, term_id}, cls)
+        {ar, fvar, acc ++ cls, %{st | goal: cls ++ st.goal}}
       end)
 
     # 5. Clause-level Andrews equality (`ReplaceAndrewsEq`), as extra instances
@@ -261,11 +303,33 @@ defmodule Astraea.Clausifier do
       axioms_dropped: length(raw_axioms) - length(selected_axioms),
       cnf_truncated: st.cnf_truncated,
       definitions: st.definitions,
-      andrews_instances: length(extra)
+      andrews_instances: length(extra),
+      goal_clauses: MapSet.new(st.goal),
+      clause_levels: st.levels,
+      formulas: input_formulas(prep_axioms, prep_conjs, st.cnf_of)
     }
 
     {arena, Enum.uniq(all_clauses ++ extra), info}
   end
+
+  # The preprocessed formulas before the CNF as one-literal clauses with their TPTP
+  # role and their own clauses, conjectures negated: Leo-III's `initialProblem`,
+  # which it sends to external provers so that they clausify the problem themselves.
+  # The clauses let a refutation that cites a formula be re-proved from its CNF.
+  defp input_formulas(prep_axioms, prep_conjs, cnf_of) do
+    axioms =
+      for {role, id} <- Enum.reverse(prep_axioms) do
+        role = if role == "negated_conjecture", do: role, else: "axiom"
+        {MapSet.new([{:pos, id}]), role, Map.get(cnf_of, {:pos, id}, [])}
+      end
+
+    axioms ++
+      for id <- Enum.reverse(prep_conjs) do
+        {MapSet.new([{:neg, id}]), "negated_conjecture", Map.get(cnf_of, {:neg, id}, [])}
+      end
+  end
+
+  defp put_cnf(st, key, cls), do: %{st | cnf_of: Map.update(st.cnf_of, key, cls, &(&1 ++ cls))}
 
   # Leo-III `getBestFilterConfig` with the problem's axiom counts. Leo-III counts
   # the `axiom` and `hypothesis` formulas, before and after the included ones.
@@ -426,15 +490,14 @@ defmodule Astraea.Clausifier do
   # ---------------------------------------------------------------------------
 
   defp extract_definitions(%Arena{} = arena, axioms) do
-    Enum.reduce(axioms, {arena, %{}, MapSet.new()}, fn {name, role, term_id},
-                                                       {ar, def_map, names} ->
+    Enum.reduce(axioms, {arena, %{}, %{}}, fn {name, role, term_id}, {ar, def_map, names} ->
       if role in ["definition", "axiom"] do
         case match_definition(ar, term_id, role, []) do
           {:ok, ar2, const_id, rhs_id} ->
             if Map.has_key?(def_map, const_id) or const_occurs?(ar2, rhs_id, const_id) do
               {ar2, def_map, names}
             else
-              {ar2, Map.put(def_map, const_id, rhs_id), MapSet.put(names, name)}
+              {ar2, Map.put(def_map, const_id, rhs_id), Map.put(names, const_id, name)}
             end
 
           :error ->
@@ -444,6 +507,94 @@ defmodule Astraea.Clausifier do
         {ar, def_map, names}
       end
     end)
+  end
+
+  # `c = ^[X1, ..., Xn]: b` as `! [X1, ..., Xn]: (c @ X1 @ ... @ Xn) = b`, so that the
+  # definition is used by rewriting and resolution without extensionality.
+  defp definition_axiom(%Arena{} = arena, const_id, rhs_id) do
+    {doms, body} = peel_lambdas(arena, rhs_id, [])
+    n = length(doms)
+
+    {arena, lhs} =
+      doms
+      |> Enum.with_index()
+      |> Enum.reduce({arena, const_id}, fn {dom, i}, {ar, fun} ->
+        {ar, var} = Arena.mk_bvar(ar, n - 1 - i, dom)
+        Arena.mk_app(ar, fun, var)
+      end)
+
+    {arena, eq} = Arena.mk_eq(arena, lhs, body)
+
+    doms
+    |> Enum.reverse()
+    |> Enum.reduce({arena, eq}, fn dom, {ar, b} -> Arena.mk_forall(ar, dom, b) end)
+  end
+
+  defp peel_lambdas(arena, term_id, doms) do
+    case Arena.get_node(arena, term_id) do
+      {@tag_lam, _, _, dom, body} -> peel_lambdas(arena, body, [dom | doms])
+      _ -> {Enum.reverse(doms), term_id}
+    end
+  end
+
+  # Definitions whose unfolding exceeds `@max_unfolded_size` nodes, counted as a tree,
+  # are not inlined and keep their defining axiom. Nested definitions shared in the
+  # term DAG can unfold to exponentially large trees (ITP228^1, NUM686^4), whose
+  # clauses search would discard as too heavy anyway. Repeats until the remaining
+  # definitions all fit, so problems without such definitions are unchanged.
+  defp bound_unfolding(%Arena{} = arena, def_map, def_names) do
+    big =
+      def_map
+      |> Enum.map_reduce(%{}, fn {const_id, rhs_id}, memo ->
+        {size, memo} = unfolded_size(arena, rhs_id, def_map, @max_unfold_depth, memo)
+        {{const_id, size}, memo}
+      end)
+      |> elem(0)
+      |> Enum.filter(fn {_const_id, size} -> size > @max_unfolded_size end)
+      |> Enum.map(&elem(&1, 0))
+
+    if big == [],
+      do: {def_map, def_names},
+      else: bound_unfolding(arena, Map.drop(def_map, big), Map.drop(def_names, big))
+  end
+
+  # Tree size of `term_id` with `def_map` unfolded `depth` levels deep, saturating
+  # just above `@max_unfolded_size` (memoized on `{term_id, depth}`).
+  defp unfolded_size(_arena, _term_id, _def_map, depth, memo) when depth < 0, do: {1, memo}
+
+  defp unfolded_size(arena, term_id, def_map, depth, memo) do
+    case memo do
+      %{{^term_id, ^depth} => size} ->
+        {size, memo}
+
+      _ ->
+        {size, memo} =
+          case Map.fetch(def_map, term_id) do
+            {:ok, rhs_id} ->
+              unfolded_size(arena, rhs_id, def_map, depth - 1, memo)
+
+            :error ->
+              case Arena.get_node(arena, term_id) do
+                {tag, _, _, left, right} when tag in [@tag_app, @tag_eq, @tag_or] ->
+                  {l, memo} = unfolded_size(arena, left, def_map, depth, memo)
+                  {r, memo} = unfolded_size(arena, right, def_map, depth, memo)
+                  {min(1 + l + r, @max_unfolded_size + 1), memo}
+
+                {tag, _, _, _, body} when tag in [@tag_lam, @tag_forall] ->
+                  {b, memo} = unfolded_size(arena, body, def_map, depth, memo)
+                  {min(1 + b, @max_unfolded_size + 1), memo}
+
+                {@tag_not, _, _, arg, _} ->
+                  {a, memo} = unfolded_size(arena, arg, def_map, depth, memo)
+                  {min(1 + a, @max_unfolded_size + 1), memo}
+
+                _ ->
+                  {1, memo}
+              end
+          end
+
+        {size, Map.put(memo, {term_id, depth}, size)}
+    end
   end
 
   defp match_definition(%Arena{} = arena, term_id, role, binder_tys) do
@@ -538,49 +689,62 @@ defmodule Astraea.Clausifier do
   defp inline_defs(%Arena{} = arena, term_id, def_map, _depth) when map_size(def_map) == 0,
     do: {arena, term_id}
 
-  defp inline_defs(%Arena{} = arena, term_id, _def_map, 0), do: {arena, term_id}
-
+  # Memoized on `{term_id, depth}`: walked as a tree, nested definitions shared in
+  # the term DAG are unfolded exponentially often (ITP228^1 ran for minutes).
   defp inline_defs(%Arena{} = arena, term_id, def_map, depth) do
+    {arena, inlined, _memo} = inline_defs(arena, term_id, def_map, depth, %{})
+    {arena, inlined}
+  end
+
+  defp inline_defs(arena, term_id, _def_map, 0, memo), do: {arena, term_id, memo}
+
+  defp inline_defs(arena, term_id, def_map, depth, memo) do
+    case memo do
+      %{{^term_id, ^depth} => inlined} ->
+        {arena, inlined, memo}
+
+      _ ->
+        {arena, inlined, memo} = do_inline_defs(arena, term_id, def_map, depth, memo)
+        {arena, inlined, Map.put(memo, {term_id, depth}, inlined)}
+    end
+  end
+
+  defp do_inline_defs(arena, term_id, def_map, depth, memo) do
     case Map.fetch(def_map, term_id) do
       {:ok, rhs_id} ->
-        inline_defs(arena, rhs_id, def_map, depth - 1)
+        inline_defs(arena, rhs_id, def_map, depth - 1, memo)
 
       :error ->
         {tag, _flags, _ty_id, left, right} = Arena.get_node(arena, term_id)
 
         case tag do
-          @tag_app ->
-            {arena, l2} = inline_defs(arena, left, def_map, depth)
-            {arena, r2} = inline_defs(arena, right, def_map, depth)
-            Arena.mk_app(arena, l2, r2)
+          tag when tag in [@tag_app, @tag_eq, @tag_or] ->
+            {arena, l2, memo} = inline_defs(arena, left, def_map, depth, memo)
+            {arena, r2, memo} = inline_defs(arena, right, def_map, depth, memo)
+            {arena, node} = rebuild(arena, tag, left, l2, r2)
+            {arena, node, memo}
 
-          @tag_lam ->
-            {arena, b2} = inline_defs(arena, right, def_map, depth)
-            Arena.mk_lam(arena, left, b2)
-
-          @tag_forall ->
-            {arena, b2} = inline_defs(arena, right, def_map, depth)
-            Arena.mk_forall(arena, left, b2)
-
-          @tag_eq ->
-            {arena, l2} = inline_defs(arena, left, def_map, depth)
-            {arena, r2} = inline_defs(arena, right, def_map, depth)
-            Arena.mk_eq(arena, l2, r2)
-
-          @tag_or ->
-            {arena, l2} = inline_defs(arena, left, def_map, depth)
-            {arena, r2} = inline_defs(arena, right, def_map, depth)
-            Arena.mk_or(arena, l2, r2)
+          tag when tag in [@tag_lam, @tag_forall] ->
+            {arena, b2, memo} = inline_defs(arena, right, def_map, depth, memo)
+            {arena, node} = rebuild(arena, tag, left, nil, b2)
+            {arena, node, memo}
 
           @tag_not ->
-            {arena, l2} = inline_defs(arena, left, def_map, depth)
-            Arena.mk_not(arena, l2)
+            {arena, l2, memo} = inline_defs(arena, left, def_map, depth, memo)
+            {arena, node} = Arena.mk_not(arena, l2)
+            {arena, node, memo}
 
           _ ->
-            {arena, term_id}
+            {arena, term_id, memo}
         end
     end
   end
+
+  defp rebuild(arena, @tag_app, _left, l2, r2), do: Arena.mk_app(arena, l2, r2)
+  defp rebuild(arena, @tag_eq, _left, l2, r2), do: Arena.mk_eq(arena, l2, r2)
+  defp rebuild(arena, @tag_or, _left, l2, r2), do: Arena.mk_or(arena, l2, r2)
+  defp rebuild(arena, @tag_lam, ty, nil, b2), do: Arena.mk_lam(arena, ty, b2)
+  defp rebuild(arena, @tag_forall, ty, nil, b2), do: Arena.mk_forall(arena, ty, b2)
 
   # ---------------------------------------------------------------------------
   # 2. Leibniz Equality & Bi-Implication Recognition
@@ -590,6 +754,12 @@ defmodule Astraea.Clausifier do
   def rewrite_leibniz(%Arena{} = arena, term_id) do
     {tag, _flags, _ty_id, left, right} = Arena.get_node(arena, term_id)
 
+    if tag in [@tag_forall, @tag_lam, @tag_app, @tag_eq, @tag_or, @tag_not],
+      do: Arena.memoize(arena, {:leibniz, term_id}, &do_rewrite_leibniz(&1, tag, left, right)),
+      else: {arena, term_id}
+  end
+
+  defp do_rewrite_leibniz(arena, tag, left, right) do
     case tag do
       @tag_forall ->
         {arena, body_rewritten} = rewrite_leibniz(arena, right)
@@ -631,9 +801,6 @@ defmodule Astraea.Clausifier do
           :error ->
             Arena.mk_not(arena, l2)
         end
-
-      _ ->
-        {arena, term_id}
     end
   end
 
@@ -739,6 +906,12 @@ defmodule Astraea.Clausifier do
   def rewrite_andrews(%Arena{} = arena, term_id) do
     {tag, _flags, _ty_id, left, right} = Arena.get_node(arena, term_id)
 
+    if tag in [@tag_forall, @tag_lam, @tag_app, @tag_eq, @tag_or, @tag_not],
+      do: Arena.memoize(arena, {:andrews, term_id}, &do_rewrite_andrews(&1, tag, left, right)),
+      else: {arena, term_id}
+  end
+
+  defp do_rewrite_andrews(arena, tag, left, right) do
     case tag do
       @tag_forall ->
         {arena, body} = rewrite_andrews(arena, right)
@@ -770,9 +943,6 @@ defmodule Astraea.Clausifier do
       @tag_not ->
         {arena, l2} = rewrite_andrews(arena, left)
         Arena.mk_not(arena, l2)
-
-      _ ->
-        {arena, term_id}
     end
   end
 
@@ -903,11 +1073,115 @@ defmodule Astraea.Clausifier do
   # 3. SInE Premise Selection for Large Axiom Theories
   # ---------------------------------------------------------------------------
 
-  defp sine_filter(%Arena{} = arena, axioms, conjectures, limit) do
+  # Step 1 of `clausify_with_info/2`: the definitions to inline and the axioms
+  # that remain (definitions that are not inlined are kept as pointwise axioms).
+  defp prepare_axioms(%TptpLower{} = lowered, opts) do
+    arena = lowered.arena
+
+    # 1. Extract constant definitions `c = rhs` and inline across axioms & conjectures
+    {arena, all_defs, all_names} = extract_definitions(arena, lowered.axioms)
+    {def_map, def_names} = bound_unfolding(arena, all_defs, all_names)
+
+    # `unfold: :formulas` (E's `unroll_only_formulas`) inlines only the definitions
+    # of `$o` constants and keeps lambda definitions such as `subset` as symbols.
+    {def_map, def_names} =
+      if Keyword.get(opts, :unfold, :all) == :formulas do
+        formula? = fn {const_id, _} -> Arena.type_of(arena, const_id) == 0 end
+        {Map.filter(def_map, formula?), Map.filter(def_names, formula?)}
+      else
+        {def_map, def_names}
+      end
+
+    defined_names = MapSet.new(Map.values(def_names))
+
+    # Definitions that are not inlined keep their axiom, stated pointwise.
+    {arena, kept_defs} =
+      all_defs
+      |> Enum.reject(fn {const_id, _rhs} -> Map.has_key?(def_map, const_id) end)
+      |> Enum.map_reduce(arena, fn {const_id, rhs_id}, ar ->
+        {ar, axiom_id} = definition_axiom(ar, const_id, rhs_id)
+        {{Map.fetch!(all_names, const_id), axiom_id}, ar}
+      end)
+      |> then(fn {kept, ar} -> {ar, Map.new(kept)} end)
+
+    raw_axioms =
+      lowered.axioms
+      |> Enum.reject(fn {name, role, _id} ->
+        role == "definition" and MapSet.member?(defined_names, name)
+      end)
+      |> Enum.map(fn {name, role, id} -> {name, role, Map.get(kept_defs, name, id)} end)
+
+    {arena, def_map, raw_axioms}
+  end
+
+  # `:premise_model` is a model, `false` (none) or unset (`ASTRAEA_PREMISE_MODEL`).
+  defp premise_model(opts) do
+    case Keyword.get(opts, :premise_model) do
+      nil -> PremiseModel.from_env()
+      false -> nil
+      model -> model
+    end
+  end
+
+  # Hypotheses first, then the other axioms by decreasing premise-model score.
+  defp premise_ranking(arena, axioms, conjectures, model) do
+    {ax_with_syms, ctx} = premise_context(arena, axioms, conjectures)
+    {hyps, rest} = Enum.split_with(ax_with_syms, fn {_ax, role, _syms} -> hypothesis?(role) end)
+
+    scored =
+      Enum.map(rest, fn {ax, _role, syms} -> {ax, PremiseModel.features(arena, ax, syms, ctx)} end)
+
+    Enum.map(hyps, &elem(&1, 0)) ++ PremiseModel.rank(model, scored)
+  end
+
+  # Level of an axiom by its rank: hypotheses 0, then 1 + floor(log2(rank)) over
+  # the other axioms (1 for the best, 2 for the next two, 3 for the next four ...).
+  defp premise_levels(nil), do: %{}
+
+  defp premise_levels(ranking) do
+    {hyps, rest} = Enum.split_with(ranking, fn {_n, role, _id} -> hypothesis?(role) end)
+
+    rest
+    |> Enum.with_index(1)
+    |> Map.new(fn {{name, _role, _id}, rank} -> {name, 1 + floor(:math.log2(rank))} end)
+    |> Map.merge(Map.new(hyps, fn {name, _role, _id} -> {name, 0} end))
+  end
+
+  # SInE-style selection of at most `limit` axioms. With a premise ranking
+  # (`premise_ranking/4`) its first `limit` axioms are kept; otherwise hypotheses
+  # and the axioms triggered within three layers, lightest first.
+  defp sine_filter(_arena, _axioms, _conjectures, limit, ranking) when ranking != nil,
+    do: Enum.take(ranking, limit)
+
+  defp sine_filter(%Arena{} = arena, axioms, conjectures, limit, nil) do
+    {ax_with_syms, ctx} = premise_context(arena, axioms, conjectures)
+
+    selected =
+      for {{name, _r, _id} = ax, role, _syms} <- ax_with_syms,
+          hypothesis?(role) or Map.has_key?(ctx.depths, name),
+          do: ax
+
+    if selected == [] do
+      Enum.take(axioms, limit)
+    else
+      selected
+      |> Enum.sort_by(fn {_name, role, term_id} ->
+        {w, _v} = Arena.term_weight_and_vars(arena, term_id)
+        {if(hypothesis?(role), do: 0, else: 1), w}
+      end)
+      |> Enum.take(limit)
+    end
+  end
+
+  defp hypothesis?(role), do: role in ["hypothesis", "assumption", "negated_conjecture"]
+
+  # Symbols per axiom and the `PremiseModel.context/0` of the problem: the SInE
+  # layer (1-3) that first triggers each axiom, counting from the conjecture and
+  # hypothesis symbols.
+  defp premise_context(arena, axioms, conjectures) do
     ax_with_syms =
       Enum.map(axioms, fn {_name, role, term_id} = ax ->
-        syms = collect_consts(arena, term_id, MapSet.new())
-        {ax, role, syms}
+        {ax, role, collect_consts(arena, term_id, MapSet.new())}
       end)
 
     df =
@@ -915,48 +1189,46 @@ defmodule Astraea.Clausifier do
         Enum.reduce(syms, acc, fn s, m -> Map.update(m, s, 1, &(&1 + 1)) end)
       end)
 
-    seed_syms =
+    conj_syms =
       Enum.reduce(conjectures, MapSet.new(), fn {_n, id}, acc ->
         collect_consts(arena, id, acc)
       end)
 
     seed_syms =
-      Enum.reduce(ax_with_syms, seed_syms, fn {_ax, role, syms}, acc ->
-        if role in ["hypothesis", "assumption", "negated_conjecture"] do
-          MapSet.union(acc, syms)
-        else
-          acc
-        end
+      Enum.reduce(ax_with_syms, conj_syms, fn {_ax, role, syms}, acc ->
+        if hypothesis?(role), do: MapSet.union(acc, syms), else: acc
       end)
 
-    {selected, _frontier} =
-      Enum.reduce(1..3, {[], seed_syms}, fn _step, {sel_acc, frontier} ->
-        newly_triggered =
-          ax_with_syms
-          |> Enum.filter(fn {_ax, role, syms} ->
-            role in ["hypothesis", "assumption", "negated_conjecture"] or
-              triggers_axiom?(syms, frontier, df)
+    {depths, _frontier} =
+      Enum.reduce(1..3, {%{}, seed_syms}, fn depth, {depths, frontier} ->
+        triggered =
+          Enum.filter(ax_with_syms, fn {{name, _, _}, role, syms} ->
+            not Map.has_key?(depths, name) and
+              (hypothesis?(role) or triggers_axiom?(syms, frontier, df))
           end)
 
-        new_frontier =
-          Enum.reduce(newly_triggered, frontier, fn {_ax, _r, syms}, acc ->
-            MapSet.union(acc, syms)
-          end)
-
-        {Enum.uniq(sel_acc ++ Enum.map(newly_triggered, &elem(&1, 0))), new_frontier}
+        {Enum.reduce(triggered, depths, fn {{name, _, _}, _r, _s}, d ->
+           Map.put(d, name, depth)
+         end),
+         Enum.reduce(triggered, frontier, fn {_ax, _r, syms}, acc -> MapSet.union(acc, syms) end)}
       end)
 
-    if selected == [] do
-      Enum.take(axioms, limit)
-    else
-      selected
-      |> Enum.sort_by(fn {_name, role, term_id} ->
-        role_prio = if role in ["hypothesis", "assumption", "negated_conjecture"], do: 0, else: 1
-        {w, _v} = Arena.term_weight_and_vars(arena, term_id)
-        {role_prio, w}
-      end)
-      |> Enum.take(limit)
-    end
+    {ax_with_syms, %{conj_syms: conj_syms, df: df, depths: depths, n: length(axioms)}}
+  end
+
+  @doc """
+  Training data of `Astraea.Engine.PremiseModel`: `{name, features}` for every
+  axiom the premise filter would rank (definitions that are always inlined and
+  hypotheses are left out), with the clausifier options `opts`.
+  """
+  @spec premise_samples(TptpLower.t(), keyword()) :: [{String.t(), [float()]}]
+  def premise_samples(%TptpLower{} = lowered, opts \\ []) do
+    {arena, _def_map, raw_axioms} = prepare_axioms(lowered, opts)
+    {ax_with_syms, ctx} = premise_context(arena, raw_axioms, lowered.conjectures)
+
+    for {{name, _, _} = ax, role, syms} <- ax_with_syms,
+        not hypothesis?(role),
+        do: {name, PremiseModel.features(arena, ax, syms, ctx)}
   end
 
   defp triggers_axiom?(syms, frontier, df) do
@@ -1018,6 +1290,23 @@ defmodule Astraea.Clausifier do
 
     {arena, trees, st} =
       if st.renaming, do: rename_formula(arena, nnf_tree, st), else: {arena, [nnf_tree], st}
+
+    # Without renaming, a formula whose plain CNF would be cut is renamed instead,
+    # so that no clause is lost.
+    {arena, trees, st} =
+      case trees do
+        [tree] when not st.renaming ->
+          case nnf_to_cnf(tree) do
+            {_cls, true} ->
+              rename_formula(arena, tree, st)
+
+            _ ->
+              {arena, trees, st}
+          end
+
+        _ ->
+          {arena, trees, st}
+      end
 
     {raw_clauses, st} =
       Enum.reduce(trees, {[], st}, fn tree, {acc, st} ->
@@ -1320,8 +1609,10 @@ defmodule Astraea.Clausifier do
   defp mk_nnf_or(l, :bot), do: l
   defp mk_nnf_or(l, r), do: {:or, l, r}
 
-  # Returns `{clauses, truncated?}`: beyond `@max_cnf_clauses_per_formula` clauses
-  # are dropped, which keeps refutations sound but loses models.
+  # Returns `{clauses, truncated?}`: a distribution beyond
+  # `@max_cnf_clauses_per_formula` clauses is cut, which keeps refutations sound but
+  # loses models. Conjunctions only add up their conjuncts and are never cut: a
+  # negated conjecture with many hypotheses (SEU520^1) needs its last conjuncts.
   defp nnf_to_cnf(:top), do: {[], false}
   defp nnf_to_cnf(:bot), do: {[[]], false}
   defp nnf_to_cnf({:lit, pol, id}), do: {[[{pol, id}]], false}
@@ -1329,9 +1620,7 @@ defmodule Astraea.Clausifier do
   defp nnf_to_cnf({:and, l, r}) do
     {cls_l, t_l} = nnf_to_cnf(l)
     {cls_r, t_r} = nnf_to_cnf(r)
-    all = cls_l ++ cls_r
-    kept = Enum.take(all, @max_cnf_clauses_per_formula)
-    {kept, t_l or t_r or length(kept) < length(all)}
+    {cls_l ++ cls_r, t_l or t_r}
   end
 
   defp nnf_to_cnf({:or, l, r}) do

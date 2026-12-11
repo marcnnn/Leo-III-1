@@ -320,6 +320,14 @@ defmodule Astraea.InterfaceTest do
       assert Keyword.get(Map.new(wide)[:induction], :induction)
     end
 
+    test "AVATAR branch variants follow the 16 strategies" do
+      extra = Portfolio.wide_strategies(18) |> Enum.drop(16) |> Map.new()
+
+      assert extra[:broad_avatar_last][:avatar_branch] == :last
+      assert extra[:tight_avatar_random][:avatar_branch] == {:random, 1}
+      assert Enum.all?(Map.values(extra), & &1[:avatar])
+    end
+
     test "slices fit the timeout and run at most `cores` strategies" do
       for timeout <- [500, 2_500, 60_000, 300_000], cores <- [1, 4, 14] do
         slices = Schedule.build(timeout, cores)
