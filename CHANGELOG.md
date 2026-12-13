@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to Astraea are recorded here, in the style of
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each entry names what
+changed, the measured effect and the commit. Benchmark claims follow
+`Notes/thesis_work_log.md`: kernel-checked proofs only, paired runs, holdout untouched.
+
+## [Unreleased]
+
+### Added
+- `scripts/astraea_axiom_curve.exs`: repeatable version of the Entry 021
+  irrelevant-axiom experiment. Reduces a problem to the axioms cited by an
+  external proof plus the k next-ranked axioms of the premise model and runs
+  `goal_standard` or the 1-core schedule on it, one CSV row per (problem, k, mode)
+  with status, time and given clauses per second.
+
+## Earlier work on branch `astraea`
+
+Summarised from the commit log; details and measurements are in
+`Notes/thesis_work_log.md` (Entries 024-026) and `Notes/performance_optimization_plan.md`.
+
+- `f53221cb` opt12b: `bridge_def_map` kept on peeled Megalodon hypotheses, large/huge 1-core slice shares recalibrated.
+- `58af4ad3` opt12: shared-subformula renaming, lambda lifting, hypothesis SInE seeding, non-AVATAR SInE/HO schedules.
+- `563b7544` opt11: cycle-free definition extraction, goal-directed SInE/AVATAR schedules (Dev 199/300, +10/-0 vs opt10).
+- `c42517dc` opt10: CdclSat 1-UIP fix, CDCL AVATAR refuter, DER, native `conj_weight`.
+- `31e81490` opt9: native Rustler Huet unification, large-theory SInE burst.
+- `6109e3b3` opt8: lazy clauses with 5 or more literals, deferred enqueue subsumption.
+- `bcb3f77e` opt7: worker-private Rustler `NativeArena`.
+- `51dddd5c` opt6: bounded discrimination trees, 60 s schedule rebalance.
+- `402cef99` and earlier, opt1-opt5: clausification cache, two-phase 60 s schedule, indexing and CSR.
