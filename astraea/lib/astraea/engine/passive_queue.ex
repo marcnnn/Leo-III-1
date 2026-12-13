@@ -53,62 +53,108 @@ defmodule Astraea.Engine.PassiveQueue do
       do: insert(q, Map.put(item, :learned, scorer.(item)))
 
   def insert(%__MODULE__{} = q, item) do
-    %{q | items: Map.put(q.items, item.id, item), queues: map_queues(q, item, &:gb_sets.add/2)}
+    %{
+      q
+      | items: Map.put(q.items, item.id, item),
+        queues: insert_queues(q.queues, q.schedule, item, 0, tuple_size(q.schedule))
+    }
   end
 
   @doc "Removes the clauses with the given ids (absent ids are ignored)."
   @spec delete(t(), Enumerable.t()) :: t()
   def delete(%__MODULE__{} = q, ids) do
-    Enum.reduce(ids, q, fn id, acc ->
-      case Map.pop(acc.items, id) do
-        {nil, _} -> acc
-        {item, items} -> %{acc | items: items, queues: map_queues(acc, item, &:gb_sets.delete/2)}
-      end
-    end)
+    items = Map.drop(q.items, ids)
+
+    if map_size(items) == 0 and map_size(q.items) > 0 do
+      %{q | items: items, queues: Tuple.duplicate(:gb_sets.empty(), tuple_size(q.queues))}
+    else
+      %{q | items: items}
+    end
   end
 
   @doc "Pops the next given clause according to the selection schedule."
   @spec pop(t()) :: {map(), t()} | :empty
+  def pop(%__MODULE__{items: items}) when map_size(items) == 0, do: :empty
+
   def pop(%__MODULE__{} = q) do
-    if empty?(q) do
-      :empty
-    else
-      {_key, weight} = elem(q.schedule, q.slot)
-      {_, id} = :gb_sets.smallest(elem(q.queues, q.slot))
-      item = Map.fetch!(q.items, id)
-      q = delete(q, [id])
+    {key, weight} = elem(q.schedule, q.slot)
+    {item, slot_queue, items} = pop_live(elem(q.queues, q.slot), q.items, key)
 
-      q =
-        if q.taken + 1 >= weight do
-          %{q | slot: rem(q.slot + 1, tuple_size(q.schedule)), taken: 0}
-        else
-          %{q | taken: q.taken + 1}
-        end
+    queues =
+      if map_size(items) == 0 do
+        Tuple.duplicate(:gb_sets.empty(), tuple_size(q.queues))
+      else
+        put_elem(q.queues, q.slot, slot_queue)
+      end
 
-      {item, q}
-    end
+    q =
+      if q.taken + 1 >= weight do
+        %{q | items: items, queues: queues, slot: rem(q.slot + 1, tuple_size(q.schedule)), taken: 0}
+      else
+        %{q | items: items, queues: queues, taken: q.taken + 1}
+      end
+
+    {item, q}
   end
 
   @doc "The `n` best clauses of the first priority, without removing them."
   @spec take_best(t(), non_neg_integer()) :: [map()]
-  def take_best(%__MODULE__{} = q, n) do
-    q.queues
-    |> elem(0)
-    |> :gb_sets.to_list()
-    |> Enum.take(n)
-    |> Enum.map(fn {_, id} -> Map.fetch!(q.items, id) end)
+  def take_best(%__MODULE__{}, 0), do: []
+  def take_best(%__MODULE__{items: items}, _n) when map_size(items) == 0, do: []
+
+  def take_best(%__MODULE__{} = q, n) when n > 0 do
+    {key, _w} = elem(q.schedule, 0)
+    iter = :gb_sets.iterator(elem(q.queues, 0))
+    take_best_iter(iter, q.items, key, n, [])
   end
 
   @spec to_list(t()) :: [map()]
   def to_list(%__MODULE__{items: items}), do: Map.values(items)
 
-  defp map_queues(q, item, fun) do
-    q.schedule
-    |> Tuple.to_list()
-    |> Enum.with_index()
-    |> Enum.reduce(q.queues, fn {{key, _w}, i}, queues ->
-      put_elem(queues, i, fun.({priority(key, item), item.id}, elem(queues, i)))
-    end)
+  defp insert_queues(queues, _schedule, _item, i, size) when i == size, do: queues
+
+  defp insert_queues(queues, schedule, item, i, size) do
+    {key, _w} = elem(schedule, i)
+    queue = :gb_sets.add({priority(key, item), item.id}, elem(queues, i))
+    insert_queues(put_elem(queues, i, queue), schedule, item, i + 1, size)
+  end
+
+  defp pop_live(queue, items, key) do
+    {{prio, id}, rest} = :gb_sets.take_smallest(queue)
+
+    case Map.fetch(items, id) do
+      {:ok, item} ->
+        if prio == priority(key, item) do
+          {item, rest, Map.delete(items, id)}
+        else
+          pop_live(rest, items, key)
+        end
+
+      :error ->
+        pop_live(rest, items, key)
+    end
+  end
+
+  defp take_best_iter(_iter, _items, _key, 0, acc), do: Enum.reverse(acc)
+
+  defp take_best_iter(iter, items, key, rem_n, acc) do
+    case :gb_sets.next(iter) do
+      :none ->
+        Enum.reverse(acc)
+
+      {{prio, id}, next_iter} ->
+        case Map.fetch(items, id) do
+          {:ok, item} ->
+            if prio == priority(key, item) do
+              take_best_iter(next_iter, items, key, rem_n - 1, [item | acc])
+            else
+              take_best_iter(next_iter, items, key, rem_n, acc)
+            end
+
+          :error ->
+            take_best_iter(next_iter, items, key, rem_n, acc)
+        end
+    end
   end
 
   # Ties go to the newest clause (its id is larger), except in the age queue.

@@ -31,20 +31,38 @@ defmodule Astraea.Engine.Subsumption do
   # Lanes: 0 literals, 1 negative literals, 2 symbols (non-variable nodes),
   # 4..9 positive and 10..15 negative rigid-symbol buckets.
   @buckets 6
-  @pos_base 4
-  @neg_base @pos_base + @buckets
+  @max_lane 0xFFFF
+  @zero_fv {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+
+  # Polarity-independent per-term feature vectors: {symbols, b0, b1, b2, b3, b4, b5}.
+  # Precomputed leaf vectors avoid per-node tuple allocation.
+  @vec_zero {0, 0, 0, 0, 0, 0, 0}
+  @vec_sym_only {1, 0, 0, 0, 0, 0, 0}
+  @rigid_vecs {
+    {1, 1, 0, 0, 0, 0, 0},
+    {1, 0, 1, 0, 0, 0, 0},
+    {1, 0, 0, 1, 0, 0, 0},
+    {1, 0, 0, 0, 1, 0, 0},
+    {1, 0, 0, 0, 0, 1, 0},
+    {1, 0, 0, 0, 0, 0, 1}
+  }
+
+  @compile {:inline, sat: 1, inc_sym: 1, double_vec_plus_one: 1, add_vecs_plus_one: 2}
 
   @doc "The subsumption feature vector of the clause `lits`."
   @spec clause_fv(Arena.t(), Enumerable.t()) :: FVIndex.fv()
-  def clause_fv(%Arena{} = arena, lits) do
-    counts =
-      Enum.reduce(lits, :array.new(16, default: 0), fn {pol, atom}, acc ->
-        acc = bump(acc, 0)
-        acc = if pol == :neg, do: bump(acc, 1), else: acc
-        walk(arena, atom, if(pol == :pos, do: @pos_base, else: @neg_base), acc)
-      end)
+  def clause_fv(%Arena{}, %MapSet{map: map}) when map_size(map) == 0, do: @zero_fv
 
-    counts |> :array.to_list() |> FVIndex.fv()
+  def clause_fv(%Arena{} = arena, %MapSet{map: map}) do
+    do_clause_fv_list(arena, :maps.keys(map))
+  end
+
+  def clause_fv(%Arena{} = arena, lits) when is_list(lits) do
+    do_clause_fv_list(arena, lits)
+  end
+
+  def clause_fv(%Arena{} = arena, lits) do
+    do_clause_fv_list(arena, Enum.to_list(lits))
   end
 
   @doc """
@@ -53,37 +71,254 @@ defmodule Astraea.Engine.Subsumption do
   """
   @spec term_query_fv(Arena.t(), Arena.term_id()) :: FVIndex.fv()
   def term_query_fv(%Arena{} = arena, term) do
-    symbols = :array.get(2, walk(arena, term, @pos_base, :array.new(16, default: 0)))
-    FVIndex.fv([1, 0, symbols | List.duplicate(0, 13)])
+    {symbols, _memo} = count_symbols(arena, term, %{})
+    {1, 0, symbols, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
   end
 
   @doc "The cached subsumption feature vector of a clause item."
   @spec subsumption_fv(map()) :: FVIndex.fv()
   def subsumption_fv(%{sfv: sfv}), do: sfv
 
-  defp walk(arena, term, base, acc) do
-    {tag, _flags, _ty, left, right} = Arena.get_node(arena, term)
-    acc = if tag == @tag_fvar, do: acc, else: bump(acc, 2)
+  defp do_clause_fv_list(_arena, []), do: @zero_fv
 
-    case tag do
-      t when t in [@tag_const, @tag_skolem, @tag_comb] ->
-        bump(acc, base + rem(left, @buckets))
+  defp do_clause_fv_list(arena, [{:pos, atom}]) do
+    {{s, b0, b1, b2, b3, b4, b5}, _memo} = term_fv(arena, atom, %{})
+    {1, 0, s, 0, b0, b1, b2, b3, b4, b5, 0, 0, 0, 0, 0, 0}
+  end
 
-      t when t in [@tag_app, @tag_eq, @tag_or] ->
-        walk(arena, right, base, walk(arena, left, base, acc))
+  defp do_clause_fv_list(arena, [{:neg, atom}]) do
+    {{s, b0, b1, b2, b3, b4, b5}, _memo} = term_fv(arena, atom, %{})
+    {1, 1, s, 0, 0, 0, 0, 0, 0, 0, b0, b1, b2, b3, b4, b5}
+  end
 
-      @tag_not ->
-        walk(arena, left, base, acc)
+  defp do_clause_fv_list(arena, lits) do
+    do_clause_fv_acc(arena, lits, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, %{})
+  end
 
-      t when t in [@tag_lam, @tag_forall] ->
-        walk(arena, right, base, acc)
+  defp do_clause_fv_acc(
+         _arena,
+         [],
+         lits,
+         neg_lits,
+         syms,
+         p0,
+         p1,
+         p2,
+         p3,
+         p4,
+         p5,
+         n0,
+         n1,
+         n2,
+         n3,
+         n4,
+         n5,
+         _memo
+       ) do
+    {lits, neg_lits, syms, 0, p0, p1, p2, p3, p4, p5, n0, n1, n2, n3, n4, n5}
+  end
+
+  defp do_clause_fv_acc(
+         arena,
+         [{:pos, atom} | rest],
+         lits,
+         neg_lits,
+         syms,
+         p0,
+         p1,
+         p2,
+         p3,
+         p4,
+         p5,
+         n0,
+         n1,
+         n2,
+         n3,
+         n4,
+         n5,
+         memo
+       ) do
+    {{s, b0, b1, b2, b3, b4, b5}, memo} = term_fv(arena, atom, memo)
+
+    do_clause_fv_acc(
+      arena,
+      rest,
+      sat(lits + 1),
+      neg_lits,
+      sat(syms + s),
+      sat(p0 + b0),
+      sat(p1 + b1),
+      sat(p2 + b2),
+      sat(p3 + b3),
+      sat(p4 + b4),
+      sat(p5 + b5),
+      n0,
+      n1,
+      n2,
+      n3,
+      n4,
+      n5,
+      memo
+    )
+  end
+
+  defp do_clause_fv_acc(
+         arena,
+         [{pol, atom} | rest],
+         lits,
+         neg_lits,
+         syms,
+         p0,
+         p1,
+         p2,
+         p3,
+         p4,
+         p5,
+         n0,
+         n1,
+         n2,
+         n3,
+         n4,
+         n5,
+         memo
+       ) do
+    {{s, b0, b1, b2, b3, b4, b5}, memo} = term_fv(arena, atom, memo)
+    neg_lits = if pol == :neg, do: sat(neg_lits + 1), else: neg_lits
+
+    do_clause_fv_acc(
+      arena,
+      rest,
+      sat(lits + 1),
+      neg_lits,
+      sat(syms + s),
+      p0,
+      p1,
+      p2,
+      p3,
+      p4,
+      p5,
+      sat(n0 + b0),
+      sat(n1 + b1),
+      sat(n2 + b2),
+      sat(n3 + b3),
+      sat(n4 + b4),
+      sat(n5 + b5),
+      memo
+    )
+  end
+
+  # O(|DAG|) per-term feature vector memoized across the whole clause.
+  # Leaf nodes return precomputed tuples without polluting `memo`.
+  defp term_fv(arena, term, memo) do
+    case memo do
+      %{^term => vec} ->
+        {vec, memo}
 
       _ ->
-        acc
+        case Arena.get_node(arena, term) do
+          {@tag_fvar, _, _, _, _} ->
+            {@vec_zero, memo}
+
+          {tag, _, _, left, _} when tag in [@tag_const, @tag_skolem, @tag_comb] ->
+            {elem(@rigid_vecs, rem(left, @buckets)), memo}
+
+          {tag, _, _, same, same} when tag in [@tag_app, @tag_eq, @tag_or] ->
+            {vec, memo} = term_fv(arena, same, memo)
+            vec = double_vec_plus_one(vec)
+            {vec, Map.put(memo, term, vec)}
+
+          {tag, _, _, left, right} when tag in [@tag_app, @tag_eq, @tag_or] ->
+            {lvec, memo} = term_fv(arena, left, memo)
+            {rvec, memo} = term_fv(arena, right, memo)
+            vec = add_vecs_plus_one(lvec, rvec)
+            {vec, Map.put(memo, term, vec)}
+
+          {@tag_not, _, _, left, _} ->
+            {vec, memo} = term_fv(arena, left, memo)
+            vec = inc_sym(vec)
+            {vec, Map.put(memo, term, vec)}
+
+          {tag, _, _, _, right} when tag in [@tag_lam, @tag_forall] ->
+            {vec, memo} = term_fv(arena, right, memo)
+            vec = inc_sym(vec)
+            {vec, Map.put(memo, term, vec)}
+
+          _ ->
+            {@vec_sym_only, memo}
+        end
     end
   end
 
-  defp bump(counts, lane), do: :array.set(lane, :array.get(lane, counts) + 1, counts)
+  defp count_symbols(arena, term, memo) do
+    case memo do
+      %{^term => n} ->
+        {n, memo}
+
+      _ ->
+        case Arena.get_node(arena, term) do
+          {@tag_fvar, _, _, _, _} ->
+            {0, memo}
+
+          {tag, _, _, same, same} when tag in [@tag_app, @tag_eq, @tag_or] ->
+            {n, memo} = count_symbols(arena, same, memo)
+            res = sat(n + n + 1)
+            {res, Map.put(memo, term, res)}
+
+          {tag, _, _, left, right} when tag in [@tag_app, @tag_eq, @tag_or] ->
+            {ln, memo} = count_symbols(arena, left, memo)
+            {rn, memo} = count_symbols(arena, right, memo)
+            res = sat(ln + rn + 1)
+            {res, Map.put(memo, term, res)}
+
+          {@tag_not, _, _, left, _} ->
+            {n, memo} = count_symbols(arena, left, memo)
+            res = sat(n + 1)
+            {res, Map.put(memo, term, res)}
+
+          {tag, _, _, _, right} when tag in [@tag_lam, @tag_forall] ->
+            {n, memo} = count_symbols(arena, right, memo)
+            res = sat(n + 1)
+            {res, Map.put(memo, term, res)}
+
+          _ ->
+            {1, memo}
+        end
+    end
+  end
+
+  defp sat(x) when x > @max_lane, do: @max_lane
+  defp sat(x), do: x
+
+  defp inc_sym({s, b0, b1, b2, b3, b4, b5}) do
+    {sat(s + 1), b0, b1, b2, b3, b4, b5}
+  end
+
+  defp double_vec_plus_one({s, b0, b1, b2, b3, b4, b5}) do
+    {
+      sat(s + s + 1),
+      sat(b0 + b0),
+      sat(b1 + b1),
+      sat(b2 + b2),
+      sat(b3 + b3),
+      sat(b4 + b4),
+      sat(b5 + b5)
+    }
+  end
+
+  defp add_vecs_plus_one(
+         {ls, lb0, lb1, lb2, lb3, lb4, lb5},
+         {rs, rb0, rb1, rb2, rb3, rb4, rb5}
+       ) do
+    {
+      sat(ls + rs + 1),
+      sat(lb0 + rb0),
+      sat(lb1 + rb1),
+      sat(lb2 + rb2),
+      sat(lb3 + rb3),
+      sat(lb4 + rb4),
+      sat(lb5 + rb5)
+    }
+  end
 
   @doc """
   Whether clause item `c` subsumes clause item `d` (items carry `:lits`, optionally
@@ -98,9 +333,24 @@ defmodule Astraea.Engine.Subsumption do
     do: MapSet.size(c.lits) <= MapSet.size(d.lits) and MapSet.subset?(c.lits, d.lits)
 
   def subsumes?(%Arena{} = arena, c, d, :matching) do
-    MapSet.size(c.lits) <= MapSet.size(d.lits) and
+    c_size = MapSet.size(c.lits)
+
+    c_size <= MapSet.size(d.lits) and
       (MapSet.subset?(c.lits, d.lits) or
-         match_lits(arena, heaviest_first(arena, c), MapSet.to_list(d.lits), %{}))
+         case c_size do
+           0 ->
+             true
+
+           1 ->
+             [{pol, pat}] = MapSet.to_list(c.lits)
+
+             Enum.any?(d.lits, fn {t_pol, t_atom} ->
+               t_pol == pol and match_atom_any?(arena, pat, t_atom, %{})
+             end)
+
+           _ ->
+             match_lits(arena, heaviest_first(arena, c), MapSet.to_list(d.lits), %{})
+         end)
   end
 
   # Heavy literals first: they have the fewest matches. Clause items cache this order.
@@ -112,6 +362,12 @@ defmodule Astraea.Engine.Subsumption do
 
   defp match_lits(_arena, [], _targets, _subst), do: true
 
+  defp match_lits(arena, [{pol, atom}], targets, subst) do
+    Enum.any?(targets, fn {t_pol, t_atom} ->
+      t_pol == pol and match_atom_any?(arena, atom, t_atom, subst)
+    end)
+  end
+
   defp match_lits(arena, [{pol, atom} | rest], targets, subst) do
     Enum.any?(targets, fn {t_pol, t_atom} = target ->
       t_pol == pol and
@@ -119,6 +375,23 @@ defmodule Astraea.Engine.Subsumption do
         |> match_atom(atom, t_atom, subst)
         |> Enum.any?(&match_lits(arena, rest, List.delete(targets, target), &1))
     end)
+  end
+
+  defp match_atom_any?(arena, pat, target, subst) do
+    case {Arena.get_node(arena, pat), Arena.get_node(arena, target)} do
+      {{@tag_eq, _, _, l, r}, {@tag_eq, _, _, s, t}} ->
+        match_pair?(arena, l, r, s, t, subst) or match_pair?(arena, l, r, t, s, subst)
+
+      _ ->
+        match?({:ok, _}, Arena.match_pattern(arena, pat, target, subst))
+    end
+  end
+
+  defp match_pair?(arena, l, r, a, b, subst) do
+    case Arena.match_pattern(arena, l, a, subst) do
+      {:ok, s1} -> match?({:ok, _}, Arena.match_pattern(arena, r, b, s1))
+      :error -> false
+    end
   end
 
   @doc """

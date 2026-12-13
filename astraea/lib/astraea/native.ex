@@ -1,7 +1,8 @@
 defmodule Astraea.Native do
   @moduledoc """
   Layer 4 Native Rustler NIF bindings (`astraea_native`) for zero-copy Arena KBO
-  ordering and SIMD 16-lane Feature-Vector (`FVIndex`) subsumption.
+  ordering, SIMD 16-lane Feature-Vector (`FVIndex`) subsumption, and SIMD 8-lane
+  Fingerprint (`FingerprintIndex`) compatibility filtering.
   """
 
   use Rustler,
@@ -19,6 +20,56 @@ defmodule Astraea.Native do
 
   @spec nif_fv_subsumes_batch([non_neg_integer()], binary()) :: [non_neg_integer()]
   def nif_fv_subsumes_batch(_cand_fv, _targets_bin),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_fv_table_new() :: reference()
+  def nif_fv_table_new(),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_fv_table_push(reference(), non_neg_integer(), non_neg_integer(), binary()) ::
+          {reference(), non_neg_integer()}
+  def nif_fv_table_push(_table_ref, _expected_len, _id, _fv_bin),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_fv_table_query_one(
+          reference(),
+          non_neg_integer(),
+          :subsumers | :subsumed,
+          binary()
+        ) :: [non_neg_integer()]
+  def nif_fv_table_query_one(_table_ref, _limit, _dir, _query_bin),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_fv_table_query(
+          reference(),
+          non_neg_integer(),
+          :subsumers | :subsumed,
+          binary()
+        ) :: [[non_neg_integer()]]
+  def nif_fv_table_query(_table_ref, _limit, _dir, _queries_bin),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_fv_table_compact(reference(), non_neg_integer(), [non_neg_integer()]) ::
+          {reference(), non_neg_integer()}
+  def nif_fv_table_compact(_table_ref, _limit, _live_ids),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_fp_table_new() :: reference()
+  def nif_fp_table_new(),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_fp_table_push(reference(), non_neg_integer(), binary()) ::
+          {reference(), non_neg_integer()}
+  def nif_fp_table_push(_table_ref, _expected_len, _fp_bin),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec nif_fp_table_query(
+          reference(),
+          non_neg_integer(),
+          :unify | :match,
+          binary()
+        ) :: [[non_neg_integer()]]
+  def nif_fp_table_query(_table_ref, _limit, _mode, _queries_bin),
     do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """

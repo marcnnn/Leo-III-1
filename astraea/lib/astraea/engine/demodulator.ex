@@ -17,16 +17,22 @@ defmodule Astraea.Engine.Demodulator do
   than `s` (the matcher is not a renaming) or `rσ < t`.
   """
 
+  import Bitwise
+
   alias Astraea.Arena
   alias Astraea.Calculus.Ordering
   alias Astraea.Engine.DiscriminationTree
 
+  @tag_bvar 2
   @tag_fvar 3
   @tag_app 4
   @tag_lam 5
   @tag_eq 6
   @tag_not 7
   @tag_or 8
+  @tag_forall 9
+
+  @flag_has_bvar 0x01
 
   @doc """
   The rules of a positive unit equation clause item: maps with the clause `:id`,
@@ -200,30 +206,94 @@ defmodule Astraea.Engine.Demodulator do
   variables, not below `forall` (outermost first).
   """
   @spec redex_positions(Arena.t(), Arena.term_id()) :: [Arena.term_id()]
-  def redex_positions(%Arena{} = arena, term) do
-    arena |> positions(term, []) |> Enum.reverse() |> Enum.uniq()
+  def redex_positions(%Arena{nodes: nodes}, term) do
+    {acc, _seen, _memo} = positions(nodes, term, true, [], %{}, %{})
+    Enum.reverse(acc)
   end
 
-  defp positions(arena, term, acc) do
-    {tag, _flags, _ty, left, right} = Arena.get_node(arena, term)
+  defp positions(nodes, term, check_loose?, acc, seen, memo) do
+    if is_map_key(seen, term) do
+      {acc, seen, memo}
+    else
+      seen = Map.put(seen, term, true)
+      {tag, flags, _ty, left, right} = Map.fetch!(nodes, term)
 
-    acc =
-      if tag != @tag_fvar and not Arena.has_loose_bvar?(arena, term, 0),
-        do: [term | acc],
-        else: acc
+      if tag == @tag_fvar do
+        {acc, seen, memo}
+      else
+        has_bvar? = band(flags, @flag_has_bvar) != 0
 
-    case tag do
-      t when t in [@tag_app, @tag_eq, @tag_or] ->
-        positions(arena, right, positions(arena, left, acc))
+        {loose?, memo} =
+          if check_loose? and has_bvar? do
+            {max_idx, memo} = max_loose_bvar(nodes, term, memo)
+            {max_idx >= 0, memo}
+          else
+            {false, memo}
+          end
 
-      @tag_not ->
-        positions(arena, left, acc)
+        acc = if loose?, do: acc, else: [term | acc]
 
-      @tag_lam ->
-        positions(arena, right, acc)
+        case tag do
+          t when t in [@tag_app, @tag_eq, @tag_or] ->
+            {acc, seen, memo} = positions(nodes, left, loose?, acc, seen, memo)
+            positions(nodes, right, loose?, acc, seen, memo)
+
+          @tag_not ->
+            positions(nodes, left, loose?, acc, seen, memo)
+
+          @tag_lam ->
+            positions(nodes, right, has_bvar?, acc, seen, memo)
+
+          _ ->
+            {acc, seen, memo}
+        end
+      end
+    end
+  end
+
+  # Computes the maximum escaping de Bruijn index of `term_id` (`-1` if closed)
+  # with a shared memo across the DAG so every node is visited at most once.
+  defp max_loose_bvar(nodes, term_id, memo) do
+    case memo do
+      %{^term_id => m} ->
+        {m, memo}
 
       _ ->
-        acc
+        {tag, flags, _ty, left, right} = Map.fetch!(nodes, term_id)
+
+        if band(flags, @flag_has_bvar) == 0 do
+          {-1, memo}
+        else
+          case tag do
+            @tag_bvar ->
+              {left, memo}
+
+            @tag_not ->
+              {m, memo} = max_loose_bvar(nodes, left, memo)
+              {m, Map.put(memo, term_id, m)}
+
+            t when t in [@tag_lam, @tag_forall] ->
+              {r_max, memo} = max_loose_bvar(nodes, right, memo)
+              m = if r_max > 0, do: r_max - 1, else: -1
+              {m, Map.put(memo, term_id, m)}
+
+            t when t in [@tag_app, @tag_eq, @tag_or] ->
+              {l_max, memo} = max_loose_bvar(nodes, left, memo)
+
+              {m, memo} =
+                if left == right do
+                  {l_max, memo}
+                else
+                  {r_max, memo} = max_loose_bvar(nodes, right, memo)
+                  {if(l_max >= r_max, do: l_max, else: r_max), memo}
+                end
+
+              {m, Map.put(memo, term_id, m)}
+
+            _ ->
+              {-1, memo}
+          end
+        end
     end
   end
 
@@ -233,10 +303,25 @@ defmodule Astraea.Engine.Demodulator do
   with the simultaneous substitution a matcher computes exactly in this case.
   """
   @spec idempotent?(Arena.t(), Arena.subst()) :: boolean()
+  def idempotent?(%Arena{}, subst) when map_size(subst) == 0, do: true
+
   def idempotent?(%Arena{} = arena, subst) do
+    subst_size = map_size(subst)
+
     Enum.all?(subst, fn {_var, term} ->
-      arena |> Arena.free_vars(term) |> Enum.all?(fn {id, _ty} -> not is_map_key(subst, id) end)
+      {_w, vars} = Arena.term_weight_and_vars(arena, term)
+      disjoint_keys?(vars, subst, subst_size)
     end)
+  end
+
+  defp disjoint_keys?(vars, _subst, _subst_size) when map_size(vars) == 0, do: true
+
+  defp disjoint_keys?(vars, subst, subst_size) do
+    if map_size(vars) <= subst_size do
+      not Enum.any?(vars, fn {id, _cnt} -> is_map_key(subst, id) end)
+    else
+      not Enum.any?(subst, fn {id, _term} -> is_map_key(vars, id) end)
+    end
   end
 
   defp var?(arena, term), do: match?({@tag_fvar, _, _, _, _}, Arena.get_node(arena, term))

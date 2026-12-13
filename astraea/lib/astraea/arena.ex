@@ -49,6 +49,7 @@ defmodule Astraea.Arena do
   # Node flag bits
   @flag_has_bvar 0x01
   @flag_has_fvar 0x02
+  @flag_has_skolem 0x04
 
   defstruct types: %{
               :o => @ty_o,
@@ -65,6 +66,7 @@ defmodule Astraea.Arena do
             symbol_names: %{},
             next_symbol_id: 1,
             memo: %{},
+            norm_memo: %{},
             # `{weight, free-variable multiset}` per node, see `term_weight_and_vars/2`.
             kbo_meta: %{}
 
@@ -140,9 +142,8 @@ defmodule Astraea.Arena do
   end
 
   @spec type_of(t(), term_id()) :: type_id()
-  def type_of(%__MODULE__{} = arena, term_id) do
-    {_tag, _flags, ty_id, _left, _right} = get_node(arena, term_id)
-    ty_id
+  def type_of(%__MODULE__{nodes: nodes}, term_id) do
+    elem(Map.fetch!(nodes, term_id), 2)
   end
 
   @doc """
@@ -183,21 +184,28 @@ defmodule Astraea.Arena do
           non_neg_integer()
         ) ::
           {t(), term_id()}
-  def intern_node(%__MODULE__{} = arena, tag, flags, type_id, left, right) do
+  def intern_node(
+        %__MODULE__{nodes: nodes, node_index: idx, kbo_meta: meta} = arena,
+        tag,
+        flags,
+        type_id,
+        left,
+        right
+      ) do
     node = {tag, flags, type_id, left, right}
 
-    case Map.fetch(arena.node_index, node) do
-      {:ok, id} ->
+    case idx do
+      %{^node => id} ->
         {arena, id}
 
-      :error ->
-        id = map_size(arena.nodes)
+      _ ->
+        id = map_size(nodes)
 
         arena = %{
           arena
-          | nodes: Map.put(arena.nodes, id, node),
-            node_index: Map.put(arena.node_index, node, id),
-            kbo_meta: Map.put(arena.kbo_meta, id, node_kbo_meta(arena, node))
+          | nodes: Map.put(nodes, id, node),
+            node_index: Map.put(idx, node, id),
+            kbo_meta: Map.put(meta, id, node_kbo_meta(arena, meta, node))
         }
 
         {arena, id}
@@ -256,33 +264,33 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_app(t(), term_id(), term_id()) :: {t(), term_id()}
-  def mk_app(%__MODULE__{} = arena, fun_id, arg_id) do
-    {_, f_flags, f_ty, _, _} = get_node(arena, fun_id)
-    {_, a_flags, a_ty, _, _} = get_node(arena, arg_id)
+  def mk_app(%__MODULE__{nodes: nodes, type_table: type_table} = arena, fun_id, arg_id) do
+    {_, f_flags, f_ty, _, _} = Map.fetch!(nodes, fun_id)
+    {_, a_flags, a_ty, _, _} = Map.fetch!(nodes, arg_id)
 
-    case Map.fetch!(arena.type_table, f_ty) do
+    case Map.fetch!(type_table, f_ty) do
       {:arrow, ^a_ty, ret_ty} ->
         flags = bor(f_flags, a_flags)
         intern_node(arena, @tag_app, flags, ret_ty, fun_id, arg_id)
 
       other ->
         raise ArgumentError,
-              "Type mismatch in application: expected {:arrow, #{a_ty}, _} (#{inspect(arena.type_table[a_ty])}), got #{inspect(other)}"
+              "Type mismatch in application: expected {:arrow, #{a_ty}, _} (#{inspect(type_table[a_ty])}), got #{inspect(other)}"
     end
   end
 
   @spec mk_lam(t(), term(), term_id()) :: {t(), term_id()}
-  def mk_lam(%__MODULE__{} = arena, var_ty, body_id) do
+  def mk_lam(%__MODULE__{nodes: nodes} = arena, var_ty, body_id) do
     {arena, dom_id} = intern_type(arena, var_ty)
-    {_, b_flags, cod_id, _, _} = get_node(arena, body_id)
+    {_, b_flags, cod_id, _, _} = Map.fetch!(nodes, body_id)
     {arena, arrow_id} = intern_type(arena, {:arrow, dom_id, cod_id})
     intern_node(arena, @tag_lam, b_flags, arrow_id, dom_id, body_id)
   end
 
   @spec mk_eq(t(), term_id(), term_id()) :: {t(), term_id()}
-  def mk_eq(%__MODULE__{} = arena, lhs_id, rhs_id) do
-    {_, l_flags, l_ty, _, _} = get_node(arena, lhs_id)
-    {_, r_flags, r_ty, _, _} = get_node(arena, rhs_id)
+  def mk_eq(%__MODULE__{nodes: nodes} = arena, lhs_id, rhs_id) do
+    {_, l_flags, l_ty, _, _} = Map.fetch!(nodes, lhs_id)
+    {_, r_flags, r_ty, _, _} = Map.fetch!(nodes, rhs_id)
 
     if l_ty != r_ty do
       raise ArgumentError, "Equality type mismatch: #{l_ty} != #{r_ty}"
@@ -292,8 +300,8 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_not(t(), term_id()) :: {t(), term_id()}
-  def mk_not(%__MODULE__{} = arena, arg_id) do
-    {_, flags, ty_id, _, _} = get_node(arena, arg_id)
+  def mk_not(%__MODULE__{nodes: nodes} = arena, arg_id) do
+    {_, flags, ty_id, _, _} = Map.fetch!(nodes, arg_id)
 
     if ty_id != @ty_o do
       raise ArgumentError, "Negation expects $o, got type_id #{ty_id}"
@@ -303,9 +311,9 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_or(t(), term_id(), term_id()) :: {t(), term_id()}
-  def mk_or(%__MODULE__{} = arena, lhs_id, rhs_id) do
-    {_, l_flags, l_ty, _, _} = get_node(arena, lhs_id)
-    {_, r_flags, r_ty, _, _} = get_node(arena, rhs_id)
+  def mk_or(%__MODULE__{nodes: nodes} = arena, lhs_id, rhs_id) do
+    {_, l_flags, l_ty, _, _} = Map.fetch!(nodes, lhs_id)
+    {_, r_flags, r_ty, _, _} = Map.fetch!(nodes, rhs_id)
 
     if l_ty != @ty_o or r_ty != @ty_o do
       raise ArgumentError, "Disjunction expects $o operands"
@@ -334,9 +342,9 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_forall(t(), term(), term_id()) :: {t(), term_id()}
-  def mk_forall(%__MODULE__{} = arena, var_ty, body_id) do
+  def mk_forall(%__MODULE__{nodes: nodes} = arena, var_ty, body_id) do
     {arena, dom_id} = intern_type(arena, var_ty)
-    {_, b_flags, cod_id, _, _} = get_node(arena, body_id)
+    {_, b_flags, cod_id, _, _} = Map.fetch!(nodes, body_id)
 
     if cod_id != @ty_o do
       raise ArgumentError, "Forall body must have type $o"
@@ -382,15 +390,22 @@ defmodule Astraea.Arena do
   @spec shift(t(), term_id(), integer(), non_neg_integer()) :: {t(), term_id()}
   def shift(%__MODULE__{} = arena, term_id, 0, _cutoff), do: {arena, term_id}
 
-  def shift(%__MODULE__{} = arena, term_id, delta, cutoff) do
-    {tag, flags, ty_id, left, right} = get_node(arena, term_id)
+  def shift(%__MODULE__{nodes: nodes, memo: memo} = arena, term_id, delta, cutoff) do
+    {tag, flags, ty_id, left, right} = Map.fetch!(nodes, term_id)
 
     if band(flags, @flag_has_bvar) == 0 do
       {arena, term_id}
     else
-      memoize(arena, {:shift, term_id, delta, cutoff}, fn arena ->
-        do_shift(arena, term_id, tag, ty_id, left, right, delta, cutoff)
-      end)
+      key = {:shift, term_id, delta, cutoff}
+
+      case memo do
+        %{^key => result} ->
+          {arena, result}
+
+        _ ->
+          {arena, result} = do_shift(arena, term_id, tag, ty_id, left, right, delta, cutoff)
+          {%{arena | memo: memo_put(arena.memo, key, result)}, result}
+      end
     end
   end
 
@@ -406,29 +421,29 @@ defmodule Astraea.Arena do
       @tag_app ->
         {arena, l2} = shift(arena, left, delta, cutoff)
         {arena, r2} = shift(arena, right, delta, cutoff)
-        mk_app(arena, l2, r2)
+        if l2 == left and r2 == right, do: {arena, term_id}, else: mk_app(arena, l2, r2)
 
       @tag_lam ->
         {arena, b2} = shift(arena, right, delta, cutoff + 1)
-        mk_lam(arena, left, b2)
+        if b2 == right, do: {arena, term_id}, else: mk_lam(arena, left, b2)
 
       @tag_forall ->
         {arena, b2} = shift(arena, right, delta, cutoff + 1)
-        mk_forall(arena, left, b2)
+        if b2 == right, do: {arena, term_id}, else: mk_forall(arena, left, b2)
 
       @tag_eq ->
         {arena, l2} = shift(arena, left, delta, cutoff)
         {arena, r2} = shift(arena, right, delta, cutoff)
-        mk_eq(arena, l2, r2)
+        if l2 == left and r2 == right, do: {arena, term_id}, else: mk_eq(arena, l2, r2)
 
       @tag_or ->
         {arena, l2} = shift(arena, left, delta, cutoff)
         {arena, r2} = shift(arena, right, delta, cutoff)
-        mk_or(arena, l2, r2)
+        if l2 == left and r2 == right, do: {arena, term_id}, else: mk_or(arena, l2, r2)
 
       @tag_not ->
         {arena, l2} = shift(arena, left, delta, cutoff)
-        mk_not(arena, l2)
+        if l2 == left, do: {arena, term_id}, else: mk_not(arena, l2)
 
       _ ->
         {arena, term_id}
@@ -439,15 +454,24 @@ defmodule Astraea.Arena do
   Substitutes bound variable `bvar_idx` with `replacement_id` inside `body_id`.
   """
   @spec subst_bvar(t(), term_id(), non_neg_integer(), term_id()) :: {t(), term_id()}
-  def subst_bvar(%__MODULE__{} = arena, body_id, bvar_idx, replacement_id) do
-    {tag, flags, ty_id, left, right} = get_node(arena, body_id)
+  def subst_bvar(%__MODULE__{nodes: nodes, memo: memo} = arena, body_id, bvar_idx, replacement_id) do
+    {tag, flags, ty_id, left, right} = Map.fetch!(nodes, body_id)
 
     if band(flags, @flag_has_bvar) == 0 do
       {arena, body_id}
     else
-      memoize(arena, {:subst_bvar, body_id, bvar_idx, replacement_id}, fn arena ->
-        do_subst_bvar(arena, body_id, tag, ty_id, left, right, bvar_idx, replacement_id)
-      end)
+      key = {:subst_bvar, body_id, bvar_idx, replacement_id}
+
+      case memo do
+        %{^key => result} ->
+          {arena, result}
+
+        _ ->
+          {arena, result} =
+            do_subst_bvar(arena, body_id, tag, ty_id, left, right, bvar_idx, replacement_id)
+
+          {%{arena | memo: memo_put(arena.memo, key, result)}, result}
+      end
     end
   end
 
@@ -463,31 +487,31 @@ defmodule Astraea.Arena do
       @tag_app ->
         {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
         {arena, r2} = subst_bvar(arena, right, bvar_idx, replacement_id)
-        mk_app(arena, l2, r2)
+        if l2 == left and r2 == right, do: {arena, body_id}, else: mk_app(arena, l2, r2)
 
       @tag_lam ->
         {arena, rep_shifted} = shift(arena, replacement_id, 1, 0)
         {arena, b2} = subst_bvar(arena, right, bvar_idx + 1, rep_shifted)
-        mk_lam(arena, left, b2)
+        if b2 == right, do: {arena, body_id}, else: mk_lam(arena, left, b2)
 
       @tag_forall ->
         {arena, rep_shifted} = shift(arena, replacement_id, 1, 0)
         {arena, b2} = subst_bvar(arena, right, bvar_idx + 1, rep_shifted)
-        mk_forall(arena, left, b2)
+        if b2 == right, do: {arena, body_id}, else: mk_forall(arena, left, b2)
 
       @tag_eq ->
         {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
         {arena, r2} = subst_bvar(arena, right, bvar_idx, replacement_id)
-        mk_eq(arena, l2, r2)
+        if l2 == left and r2 == right, do: {arena, body_id}, else: mk_eq(arena, l2, r2)
 
       @tag_or ->
         {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
         {arena, r2} = subst_bvar(arena, right, bvar_idx, replacement_id)
-        mk_or(arena, l2, r2)
+        if l2 == left and r2 == right, do: {arena, body_id}, else: mk_or(arena, l2, r2)
 
       @tag_not ->
         {arena, l2} = subst_bvar(arena, left, bvar_idx, replacement_id)
-        mk_not(arena, l2)
+        if l2 == left, do: {arena, body_id}, else: mk_not(arena, l2)
 
       _ ->
         {arena, body_id}
@@ -498,18 +522,31 @@ defmodule Astraea.Arena do
   Computes the full beta-eta normal form of `term_id` in the pure Elixir Reference Arena.
   """
   @spec beta_eta_norm(t(), term_id()) :: {t(), term_id()}
-  def beta_eta_norm(%__MODULE__{} = arena, term_id) do
-    {tag, _flags, _ty_id, left, right} = get_node(arena, term_id)
+  def beta_eta_norm(%__MODULE__{norm_memo: nm, nodes: nodes} = arena, term_id) do
+    case nm do
+      %{^term_id => norm_id} ->
+        {arena, norm_id}
 
-    if tag in [@tag_app, @tag_lam, @tag_forall, @tag_eq, @tag_or, @tag_not] do
-      {arena, norm_id} =
-        memoize(arena, {:norm, term_id}, &do_beta_eta_norm(&1, term_id, tag, left, right))
+      _ ->
+        {tag, _flags, _ty_id, left, right} = Map.fetch!(nodes, term_id)
 
-      # A normal form is its own normal form.
-      {%{arena | memo: memo_put(arena.memo, {:norm, norm_id}, norm_id)}, norm_id}
-    else
-      {arena, term_id}
+        if tag in [@tag_app, @tag_lam, @tag_forall, @tag_eq, @tag_or, @tag_not] do
+          {arena, norm_id} = do_beta_eta_norm(arena, term_id, tag, left, right)
+          {%{arena | norm_memo: norm_memo_put(arena.norm_memo, term_id, norm_id)}, norm_id}
+        else
+          {arena, term_id}
+        end
     end
+  end
+
+  defp norm_memo_put(nm, term_id, term_id), do: memo_put(nm, term_id, term_id)
+
+  defp norm_memo_put(nm, term_id, norm_id) when map_size(nm) >= @max_memo_entries,
+    do: %{term_id => norm_id, norm_id => norm_id}
+
+  defp norm_memo_put(nm, term_id, norm_id) do
+    nm = Map.put(nm, term_id, norm_id)
+    if is_map_key(nm, norm_id), do: nm, else: Map.put(nm, norm_id, norm_id)
   end
 
   defp do_beta_eta_norm(arena, term_id, tag, left, right) do
@@ -518,68 +555,90 @@ defmodule Astraea.Arena do
         {arena, f_norm} = beta_eta_norm(arena, left)
         {arena, a_norm} = beta_eta_norm(arena, right)
 
-        case get_node(arena, f_norm) do
+        case Map.fetch!(arena.nodes, f_norm) do
           {@tag_lam, _, _, _dom, body_id} ->
             {arena, subbed} = subst_bvar(arena, body_id, 0, a_norm)
             beta_eta_norm(arena, subbed)
 
           _ ->
-            mk_app(arena, f_norm, a_norm)
+            if f_norm == left and a_norm == right do
+              {arena, term_id}
+            else
+              mk_app(arena, f_norm, a_norm)
+            end
         end
 
       @tag_lam ->
         {arena, b_norm} = beta_eta_norm(arena, right)
 
         # Eta-contraction: (^ [X]: (F @ X)) -> F when BVar(0) does not occur free in F
-        case get_node(arena, b_norm) do
+        case Map.fetch!(arena.nodes, b_norm) do
           {@tag_app, _, _, fun_id, arg_id} ->
-            case get_node(arena, arg_id) do
+            case Map.fetch!(arena.nodes, arg_id) do
               {@tag_bvar, _, _, 0, _} ->
-                if not occurs_bvar?(arena, fun_id, 0) do
+                if not do_occurs_bvar?(arena.nodes, fun_id, 0) do
                   shift(arena, fun_id, -1, 1)
                 else
-                  mk_lam(arena, left, b_norm)
+                  if b_norm == right, do: {arena, term_id}, else: mk_lam(arena, left, b_norm)
                 end
 
               _ ->
-                mk_lam(arena, left, b_norm)
+                if b_norm == right, do: {arena, term_id}, else: mk_lam(arena, left, b_norm)
             end
 
           _ ->
-            mk_lam(arena, left, b_norm)
+            if b_norm == right, do: {arena, term_id}, else: mk_lam(arena, left, b_norm)
         end
 
       @tag_forall ->
         {arena, b_norm} = beta_eta_norm(arena, right)
-        mk_forall(arena, left, b_norm)
+        if b_norm == right, do: {arena, term_id}, else: mk_forall(arena, left, b_norm)
 
       @tag_eq ->
         {arena, l_norm} = beta_eta_norm(arena, left)
         {arena, r_norm} = beta_eta_norm(arena, right)
-        mk_eq(arena, l_norm, r_norm)
+
+        if l_norm == left and r_norm == right do
+          {arena, term_id}
+        else
+          mk_eq(arena, l_norm, r_norm)
+        end
 
       @tag_or ->
         {arena, l_norm} = beta_eta_norm(arena, left)
         {arena, r_norm} = beta_eta_norm(arena, right)
 
-        cond do
-          truth_const?(arena, l_norm, "$true") or truth_const?(arena, r_norm, "$true") ->
+        case truth_value(arena, l_norm) do
+          :true ->
             mk_const(arena, "$true", :o)
 
-          truth_const?(arena, l_norm, "$false") ->
-            {arena, r_norm}
+          :false ->
+            case truth_value(arena, r_norm) do
+              :true -> mk_const(arena, "$true", :o)
+              _ -> {arena, r_norm}
+            end
 
-          truth_const?(arena, r_norm, "$false") ->
-            {arena, l_norm}
+          nil ->
+            case truth_value(arena, r_norm) do
+              :true ->
+                mk_const(arena, "$true", :o)
 
-          true ->
-            mk_or(arena, l_norm, r_norm)
+              :false ->
+                {arena, l_norm}
+
+              nil ->
+                if l_norm == left and r_norm == right do
+                  {arena, term_id}
+                else
+                  mk_or(arena, l_norm, r_norm)
+                end
+            end
         end
 
       @tag_not ->
         {arena, l_norm} = beta_eta_norm(arena, left)
 
-        case get_node(arena, l_norm) do
+        case Map.fetch!(arena.nodes, l_norm) do
           {@tag_not, _, _, inner_id, _} ->
             {arena, inner_id}
 
@@ -587,15 +646,29 @@ defmodule Astraea.Arena do
             case Map.get(arena.symbol_names, sym) do
               "$true" -> mk_const(arena, "$false", :o)
               "$false" -> mk_const(arena, "$true", :o)
-              _ -> mk_not(arena, l_norm)
+              _ -> if l_norm == left, do: {arena, term_id}, else: mk_not(arena, l_norm)
             end
 
           _ ->
-            mk_not(arena, l_norm)
+            if l_norm == left, do: {arena, term_id}, else: mk_not(arena, l_norm)
         end
 
       _ ->
         {arena, term_id}
+    end
+  end
+
+  defp truth_value(%__MODULE__{nodes: nodes, symbol_names: names}, term_id) do
+    case Map.fetch!(nodes, term_id) do
+      {@tag_const, _, _, sym, _} ->
+        case Map.get(names, sym) do
+          "$true" -> :true
+          "$false" -> :false
+          _ -> nil
+        end
+
+      _ ->
+        nil
     end
   end
 
@@ -628,17 +701,20 @@ defmodule Astraea.Arena do
 
   @doc "Checks if term_id is a boolean constant matching name (e.g. \"$true\" or \"$false\")."
   @spec truth_const?(t(), term_id(), String.t()) :: boolean()
-  def truth_const?(%__MODULE__{} = arena, term_id, name) do
-    case get_node(arena, term_id) do
-      {@tag_const, _, _, sym, _} -> Map.get(arena.symbol_names, sym) == name
+  def truth_const?(%__MODULE__{nodes: nodes, symbol_names: names}, term_id, name) do
+    case Map.fetch!(nodes, term_id) do
+      {@tag_const, _, _, sym, _} -> Map.get(names, sym) == name
       _ -> false
     end
   end
 
   @spec occurs_bvar?(t(), term_id(), non_neg_integer()) :: boolean()
+  def occurs_bvar?(%__MODULE__{nodes: nodes}, term_id, target_idx) do
+    do_occurs_bvar?(nodes, term_id, target_idx)
+  end
 
-  def occurs_bvar?(%__MODULE__{} = arena, term_id, target_idx) do
-    {tag, flags, _ty, left, right} = get_node(arena, term_id)
+  defp do_occurs_bvar?(nodes, term_id, target_idx) do
+    {tag, flags, _ty, left, right} = Map.fetch!(nodes, term_id)
 
     if band(flags, @flag_has_bvar) == 0 do
       false
@@ -648,22 +724,22 @@ defmodule Astraea.Arena do
           left == target_idx
 
         @tag_app ->
-          occurs_bvar?(arena, left, target_idx) or occurs_bvar?(arena, right, target_idx)
+          do_occurs_bvar?(nodes, left, target_idx) or do_occurs_bvar?(nodes, right, target_idx)
 
         @tag_lam ->
-          occurs_bvar?(arena, right, target_idx + 1)
+          do_occurs_bvar?(nodes, right, target_idx + 1)
 
         @tag_forall ->
-          occurs_bvar?(arena, right, target_idx + 1)
+          do_occurs_bvar?(nodes, right, target_idx + 1)
 
         @tag_eq ->
-          occurs_bvar?(arena, left, target_idx) or occurs_bvar?(arena, right, target_idx)
+          do_occurs_bvar?(nodes, left, target_idx) or do_occurs_bvar?(nodes, right, target_idx)
 
         @tag_or ->
-          occurs_bvar?(arena, left, target_idx) or occurs_bvar?(arena, right, target_idx)
+          do_occurs_bvar?(nodes, left, target_idx) or do_occurs_bvar?(nodes, right, target_idx)
 
         @tag_not ->
-          occurs_bvar?(arena, left, target_idx)
+          do_occurs_bvar?(nodes, left, target_idx)
 
         _ ->
           false
@@ -679,12 +755,12 @@ defmodule Astraea.Arena do
   Returns the set of free variables `{fvar_id, ty_id}` occurring in `term_id`.
   """
   @spec free_vars(t(), term_id()) :: MapSet.t({non_neg_integer(), type_id()})
-  def free_vars(%__MODULE__{} = arena, term_id) do
-    collect_fvars(arena, term_id, MapSet.new())
+  def free_vars(%__MODULE__{nodes: nodes}, term_id) do
+    collect_fvars(nodes, term_id, MapSet.new())
   end
 
-  defp collect_fvars(%__MODULE__{} = arena, term_id, acc) do
-    {tag, flags, ty_id, left, right} = get_node(arena, term_id)
+  defp collect_fvars(nodes, term_id, acc) do
+    {tag, flags, ty_id, left, right} = Map.fetch!(nodes, term_id)
 
     if band(flags, @flag_has_fvar) == 0 do
       acc
@@ -694,19 +770,29 @@ defmodule Astraea.Arena do
           MapSet.put(acc, {left, ty_id})
 
         @tag_not ->
-          collect_fvars(arena, left, acc)
+          collect_fvars(nodes, left, acc)
 
         t when t in [@tag_lam, @tag_forall] ->
-          collect_fvars(arena, right, acc)
+          collect_fvars(nodes, right, acc)
 
         t when t in [@tag_app, @tag_eq, @tag_or] ->
-          acc = collect_fvars(arena, left, acc)
-          collect_fvars(arena, right, acc)
+          acc = collect_fvars(nodes, left, acc)
+          collect_fvars(nodes, right, acc)
 
         _ ->
           acc
       end
     end
+  end
+
+  @doc """
+  Returns the list of free-variable IDs occurring in `term_id` in O(1) tree traversal
+  using the cached KBO metadata.
+  """
+  @spec fvar_ids(t(), term_id()) :: [non_neg_integer()]
+  def fvar_ids(%__MODULE__{} = arena, term_id) do
+    {_w, vars} = term_weight_and_vars(arena, term_id)
+    Map.keys(vars)
   end
 
   @doc """
@@ -717,95 +803,238 @@ defmodule Astraea.Arena do
   def subst_fvar(%__MODULE__{} = arena, term_id, subst) when map_size(subst) == 0,
     do: {arena, term_id}
 
-  def subst_fvar(%__MODULE__{} = arena, term_id, subst) do
-    {arena, raw} = do_subst_fvar(arena, term_id, subst, 0)
-
-    if raw == term_id do
-      {arena, term_id}
-    else
-      beta_eta_norm(arena, raw)
-    end
-  end
-
-  defp do_subst_fvar(%__MODULE__{} = arena, term_id, subst, depth) do
-    {tag, flags, _ty_id, left, right} = get_node(arena, term_id)
+  def subst_fvar(%__MODULE__{nodes: nodes} = arena, term_id, subst) do
+    {_tag, flags, _ty_id, _left, _right} = Map.fetch!(nodes, term_id)
 
     if band(flags, @flag_has_fvar) == 0 do
       {arena, term_id}
     else
-      case tag do
-        @tag_fvar ->
-          case Map.fetch(subst, left) do
-            {:ok, rep_id} ->
-              {arena, shifted} = shift(arena, rep_id, depth, 0)
-              do_subst_fvar(arena, shifted, Map.delete(subst, left), depth)
+      {_w, vars} = term_weight_and_vars(arena, term_id)
 
-            :error ->
-              {arena, term_id}
-          end
+      if not maps_share_key?(vars, subst) do
+        {arena, term_id}
+      else
+        idempotent = subst_idempotent?(arena, subst)
+        {arena, raw, _memo} = do_subst_fvar(arena, term_id, subst, 0, idempotent, %{})
 
-        @tag_app ->
-          {arena, l2} = do_subst_fvar(arena, left, subst, depth)
-          {arena, r2} = do_subst_fvar(arena, right, subst, depth)
-          if l2 == left and r2 == right, do: {arena, term_id}, else: mk_app(arena, l2, r2)
-
-        @tag_lam ->
-          {arena, b2} = do_subst_fvar(arena, right, subst, depth + 1)
-          if b2 == right, do: {arena, term_id}, else: mk_lam(arena, left, b2)
-
-        @tag_forall ->
-          {arena, b2} = do_subst_fvar(arena, right, subst, depth + 1)
-          if b2 == right, do: {arena, term_id}, else: mk_forall(arena, left, b2)
-
-        @tag_eq ->
-          {arena, l2} = do_subst_fvar(arena, left, subst, depth)
-          {arena, r2} = do_subst_fvar(arena, right, subst, depth)
-          if l2 == left and r2 == right, do: {arena, term_id}, else: mk_eq(arena, l2, r2)
-
-        @tag_or ->
-          {arena, l2} = do_subst_fvar(arena, left, subst, depth)
-          {arena, r2} = do_subst_fvar(arena, right, subst, depth)
-          if l2 == left and r2 == right, do: {arena, term_id}, else: mk_or(arena, l2, r2)
-
-        @tag_not ->
-          {arena, l2} = do_subst_fvar(arena, left, subst, depth)
-          if l2 == left, do: {arena, term_id}, else: mk_not(arena, l2)
-
-        _ ->
+        if raw == term_id do
           {arena, term_id}
+        else
+          beta_eta_norm(arena, raw)
+        end
       end
     end
   end
 
+  defp maps_share_key?(m1, m2) when map_size(m1) == 0 or map_size(m2) == 0, do: false
+
+  defp maps_share_key?(m1, m2) do
+    if map_size(m1) <= map_size(m2) do
+      any_key_in_map?(:maps.next(:maps.iterator(m1)), m2)
+    else
+      any_key_in_map?(:maps.next(:maps.iterator(m2)), m1)
+    end
+  end
+
+  defp any_key_in_map?(:none, _other), do: false
+
+  defp any_key_in_map?({k, _v, iter}, other) do
+    if is_map_key(other, k), do: true, else: any_key_in_map?(:maps.next(iter), other)
+  end
+
+  defp subst_idempotent?(_arena, subst) when map_size(subst) <= 1, do: true
+
+  defp subst_idempotent?(arena, subst) do
+    subst_idempotent_iter?(arena, subst, :maps.next(:maps.iterator(subst)))
+  end
+
+  defp subst_idempotent_iter?(_arena, _subst, :none), do: true
+
+  defp subst_idempotent_iter?(arena, subst, {_v, rep_id, iter}) do
+    {_w, rep_vars} = term_weight_and_vars(arena, rep_id)
+
+    if maps_share_key?(rep_vars, subst) do
+      false
+    else
+      subst_idempotent_iter?(arena, subst, :maps.next(iter))
+    end
+  end
+
+  defp do_subst_fvar(%__MODULE__{nodes: nodes} = arena, term_id, subst, depth, idempotent, memo) do
+    {tag, flags, _ty_id, left, right} = Map.fetch!(nodes, term_id)
+
+    if band(flags, @flag_has_fvar) == 0 do
+      {arena, term_id, memo}
+    else
+      case tag do
+        @tag_fvar ->
+          case subst do
+            %{^left => rep_id} ->
+              {arena, shifted} = shift(arena, rep_id, depth, 0)
+
+              if idempotent do
+                {arena, shifted, memo}
+              else
+                {_s_tag, s_flags, _s_ty, _s_l, _s_r} = Map.fetch!(arena.nodes, shifted)
+
+                if band(s_flags, @flag_has_fvar) == 0 do
+                  {arena, shifted, memo}
+                else
+                  sub_subst = Map.delete(subst, left)
+
+                  if map_size(sub_subst) == 0 do
+                    {arena, shifted, memo}
+                  else
+                    sub_idem = subst_idempotent?(arena, sub_subst)
+
+                    {arena, res, _sub_memo} =
+                      do_subst_fvar(arena, shifted, sub_subst, depth, sub_idem, %{})
+
+                    {arena, res, memo}
+                  end
+                end
+              end
+
+            _ ->
+              {arena, term_id, memo}
+          end
+
+        _ ->
+          key = {term_id, depth}
+
+          case memo do
+            %{^key => cached} ->
+              {arena, cached, memo}
+
+            _ ->
+              {arena, res, memo} =
+                do_subst_fvar_compound(
+                  arena,
+                  term_id,
+                  tag,
+                  left,
+                  right,
+                  subst,
+                  depth,
+                  idempotent,
+                  memo
+                )
+
+              {arena, res, Map.put(memo, key, res)}
+          end
+      end
+    end
+  end
+
+  defp do_subst_fvar_compound(arena, term_id, tag, left, right, subst, depth, idempotent, memo) do
+    case tag do
+      @tag_app ->
+        {arena, l2, memo} = do_subst_fvar(arena, left, subst, depth, idempotent, memo)
+        {arena, r2, memo} = do_subst_fvar(arena, right, subst, depth, idempotent, memo)
+
+        if l2 == left and r2 == right do
+          {arena, term_id, memo}
+        else
+          {arena, res} = mk_app(arena, l2, r2)
+          {arena, res, memo}
+        end
+
+      @tag_lam ->
+        {arena, b2, memo} = do_subst_fvar(arena, right, subst, depth + 1, idempotent, memo)
+
+        if b2 == right do
+          {arena, term_id, memo}
+        else
+          {arena, res} = mk_lam(arena, left, b2)
+          {arena, res, memo}
+        end
+
+      @tag_forall ->
+        {arena, b2, memo} = do_subst_fvar(arena, right, subst, depth + 1, idempotent, memo)
+
+        if b2 == right do
+          {arena, term_id, memo}
+        else
+          {arena, res} = mk_forall(arena, left, b2)
+          {arena, res, memo}
+        end
+
+      @tag_eq ->
+        {arena, l2, memo} = do_subst_fvar(arena, left, subst, depth, idempotent, memo)
+        {arena, r2, memo} = do_subst_fvar(arena, right, subst, depth, idempotent, memo)
+
+        if l2 == left and r2 == right do
+          {arena, term_id, memo}
+        else
+          {arena, res} = mk_eq(arena, l2, r2)
+          {arena, res, memo}
+        end
+
+      @tag_or ->
+        {arena, l2, memo} = do_subst_fvar(arena, left, subst, depth, idempotent, memo)
+        {arena, r2, memo} = do_subst_fvar(arena, right, subst, depth, idempotent, memo)
+
+        if l2 == left and r2 == right do
+          {arena, term_id, memo}
+        else
+          {arena, res} = mk_or(arena, l2, r2)
+          {arena, res, memo}
+        end
+
+      @tag_not ->
+        {arena, l2, memo} = do_subst_fvar(arena, left, subst, depth, idempotent, memo)
+
+        if l2 == left do
+          {arena, term_id, memo}
+        else
+          {arena, res} = mk_not(arena, l2)
+          {arena, res, memo}
+        end
+
+      _ ->
+        {arena, term_id, memo}
+    end
+  end
+
   @spec occurs_fvar?(t(), term_id(), non_neg_integer(), subst()) :: boolean()
-  def occurs_fvar?(%__MODULE__{} = arena, term_id, target_fvar, subst \\ %{}) do
-    {tag, flags, _ty_id, left, right} = get_node(arena, term_id)
+  def occurs_fvar?(arena, term_id, target_fvar, subst \\ %{})
+
+  def occurs_fvar?(%__MODULE__{} = arena, term_id, target_fvar, subst)
+      when map_size(subst) == 0 do
+    {_w, vars} = term_weight_and_vars(arena, term_id)
+    is_map_key(vars, target_fvar)
+  end
+
+  def occurs_fvar?(%__MODULE__{nodes: nodes}, term_id, target_fvar, subst) do
+    do_occurs_fvar?(nodes, term_id, target_fvar, subst)
+  end
+
+  defp do_occurs_fvar?(nodes, term_id, target_fvar, subst) do
+    {tag, flags, _ty_id, left, right} = Map.fetch!(nodes, term_id)
 
     if band(flags, @flag_has_fvar) == 0 do
       false
     else
       case tag do
         @tag_fvar ->
-          cond do
-            left == target_fvar ->
-              true
-
-            Map.has_key?(subst, left) ->
-              occurs_fvar?(arena, Map.fetch!(subst, left), target_fvar, subst)
-
-            true ->
-              false
+          if left == target_fvar do
+            true
+          else
+            case subst do
+              %{^left => rep} -> do_occurs_fvar?(nodes, rep, target_fvar, subst)
+              _ -> false
+            end
           end
 
         @tag_not ->
-          occurs_fvar?(arena, left, target_fvar, subst)
+          do_occurs_fvar?(nodes, left, target_fvar, subst)
 
         t when t in [@tag_lam, @tag_forall] ->
-          occurs_fvar?(arena, right, target_fvar, subst)
+          do_occurs_fvar?(nodes, right, target_fvar, subst)
 
         t when t in [@tag_app, @tag_eq, @tag_or] ->
-          occurs_fvar?(arena, left, target_fvar, subst) or
-            occurs_fvar?(arena, right, target_fvar, subst)
+          do_occurs_fvar?(nodes, left, target_fvar, subst) or
+            do_occurs_fvar?(nodes, right, target_fvar, subst)
 
         _ ->
           false
@@ -818,59 +1047,65 @@ defmodule Astraea.Arena do
   binding only free variables in `pat_id` without modifying `target_id`.
   """
   @spec match_pattern(t(), term_id(), term_id(), subst()) :: {:ok, subst()} | :error
-  def match_pattern(%__MODULE__{} = arena, pat_id, target_id, subst \\ %{}) do
-    {tp, fp, ty_p, lp, rp} = get_node(arena, pat_id)
-    {tt, _ft, ty_t, lt, rt} = get_node(arena, target_id)
+  def match_pattern(%__MODULE__{nodes: nodes}, pat_id, target_id, subst \\ %{}) do
+    do_match_pattern(nodes, pat_id, target_id, subst)
+  end
 
-    cond do
-      ty_p != ty_t ->
-        :error
+  defp do_match_pattern(nodes, pat_id, target_id, subst) do
+    {tp, fp, ty_p, lp, rp} = Map.fetch!(nodes, pat_id)
 
-      tp == @tag_fvar ->
-        if has_loose_bvar?(arena, target_id, 0) do
+    if band(fp, @flag_has_fvar) == 0 do
+      if pat_id == target_id, do: {:ok, subst}, else: :error
+    else
+      {tt, ft, ty_t, lt, rt} = Map.fetch!(nodes, target_id)
+
+      cond do
+        ty_p != ty_t ->
           :error
-        else
-          case Map.fetch(subst, lp) do
-            {:ok, ^target_id} -> {:ok, subst}
-            {:ok, _other} -> :error
-            :error -> {:ok, Map.put(subst, lp, target_id)}
-          end
-        end
 
-      band(fp, @flag_has_fvar) == 0 ->
-        if pat_id == target_id, do: {:ok, subst}, else: :error
-
-      tp == tt ->
-        case tp do
-          @tag_not ->
-            match_pattern(arena, lp, lt, subst)
-
-          t when t in [@tag_lam, @tag_forall] ->
-            if lp == lt, do: match_pattern(arena, rp, rt, subst), else: :error
-
-          @tag_eq ->
-            with {:ok, s1} <- match_pattern(arena, lp, lt, subst),
-                 {:ok, s2} <- match_pattern(arena, rp, rt, s1) do
-              {:ok, s2}
-            else
-              :error ->
-                with {:ok, s1} <- match_pattern(arena, lp, rt, subst),
-                     {:ok, s2} <- match_pattern(arena, rp, lt, s1) do
-                  {:ok, s2}
-                end
-            end
-
-          t when t in [@tag_app, @tag_or] ->
-            with {:ok, s1} <- match_pattern(arena, lp, lt, subst) do
-              match_pattern(arena, rp, rt, s1)
-            end
-
-          _ ->
+        tp == @tag_fvar ->
+          if band(ft, @flag_has_bvar) != 0 and do_has_loose_bvar?(nodes, target_id, 0) do
             :error
-        end
+          else
+            case subst do
+              %{^lp => ^target_id} -> {:ok, subst}
+              %{^lp => _} -> :error
+              _ -> {:ok, Map.put(subst, lp, target_id)}
+            end
+          end
 
-      true ->
-        :error
+        tp == tt ->
+          case tp do
+            @tag_not ->
+              do_match_pattern(nodes, lp, lt, subst)
+
+            t when t in [@tag_lam, @tag_forall] ->
+              if lp == lt, do: do_match_pattern(nodes, rp, rt, subst), else: :error
+
+            @tag_eq ->
+              with {:ok, s1} <- do_match_pattern(nodes, lp, lt, subst),
+                   {:ok, s2} <- do_match_pattern(nodes, rp, rt, s1) do
+                {:ok, s2}
+              else
+                :error ->
+                  with {:ok, s1} <- do_match_pattern(nodes, lp, rt, subst),
+                       {:ok, s2} <- do_match_pattern(nodes, rp, lt, s1) do
+                    {:ok, s2}
+                  end
+              end
+
+            t when t in [@tag_app, @tag_or] ->
+              with {:ok, s1} <- do_match_pattern(nodes, lp, lt, subst) do
+                do_match_pattern(nodes, rp, rt, s1)
+              end
+
+            _ ->
+              :error
+          end
+
+        true ->
+          :error
+      end
     end
   end
 
@@ -945,8 +1180,12 @@ defmodule Astraea.Arena do
   with `i >= depth`. Closed lambda/forall terms return `false` at `depth = 0`.
   """
   @spec has_loose_bvar?(t(), term_id(), non_neg_integer()) :: boolean()
-  def has_loose_bvar?(%__MODULE__{} = arena, term_id, depth \\ 0) do
-    {tag, flags, _ty, left, right} = get_node(arena, term_id)
+  def has_loose_bvar?(%__MODULE__{nodes: nodes}, term_id, depth \\ 0) do
+    do_has_loose_bvar?(nodes, term_id, depth)
+  end
+
+  defp do_has_loose_bvar?(nodes, term_id, depth) do
+    {tag, flags, _ty, left, right} = Map.fetch!(nodes, term_id)
 
     if band(flags, @flag_has_bvar) == 0 do
       false
@@ -956,17 +1195,82 @@ defmodule Astraea.Arena do
           left >= depth
 
         @tag_not ->
-          has_loose_bvar?(arena, left, depth)
+          do_has_loose_bvar?(nodes, left, depth)
 
         t when t in [@tag_lam, @tag_forall] ->
-          has_loose_bvar?(arena, right, depth + 1)
+          do_has_loose_bvar?(nodes, right, depth + 1)
 
         t when t in [@tag_app, @tag_eq, @tag_or] ->
-          has_loose_bvar?(arena, left, depth) or has_loose_bvar?(arena, right, depth)
+          check_loose_bvar_binary(nodes, left, right, depth, %{}) == :loose
 
         _ ->
           false
       end
+    end
+  end
+
+  # Memoized DAG traversal for `has_loose_bvar?/3`. `memo` maps each visited
+  # non-leaf term_id to its exact maximum escaping de Bruijn index (`-1` if
+  # closed), which is independent of `depth`. Short-circuits with `:loose` as
+  # soon as any subterm has max escaping index >= `depth`.
+  defp check_loose_bvar_binary(nodes, left, right, depth, memo) do
+    case check_loose_bvar(nodes, left, depth, memo) do
+      :loose ->
+        :loose
+
+      {l_max, memo} ->
+        if left == right do
+          {l_max, memo}
+        else
+          case check_loose_bvar(nodes, right, depth, memo) do
+            :loose -> :loose
+            {r_max, memo} -> {if(l_max >= r_max, do: l_max, else: r_max), memo}
+          end
+        end
+    end
+  end
+
+  defp check_loose_bvar(nodes, term_id, depth, memo) do
+    case memo do
+      %{^term_id => m} ->
+        if m >= depth, do: :loose, else: {m, memo}
+
+      _ ->
+        {tag, flags, _ty, left, right} = Map.fetch!(nodes, term_id)
+
+        if band(flags, @flag_has_bvar) == 0 do
+          {-1, memo}
+        else
+          case tag do
+            @tag_bvar ->
+              if left >= depth, do: :loose, else: {left, memo}
+
+            @tag_not ->
+              case check_loose_bvar(nodes, left, depth, memo) do
+                :loose -> :loose
+                {m, memo} -> {m, Map.put(memo, term_id, m)}
+              end
+
+            t when t in [@tag_lam, @tag_forall] ->
+              case check_loose_bvar(nodes, right, depth + 1, memo) do
+                :loose ->
+                  :loose
+
+                {r_max, memo} ->
+                  m = if r_max > 0, do: r_max - 1, else: -1
+                  {m, Map.put(memo, term_id, m)}
+              end
+
+            t when t in [@tag_app, @tag_eq, @tag_or] ->
+              case check_loose_bvar_binary(nodes, left, right, depth, memo) do
+                :loose -> :loose
+                {m, memo} -> {m, Map.put(memo, term_id, m)}
+              end
+
+            _ ->
+              {-1, memo}
+          end
+        end
     end
   end
 
@@ -1254,15 +1558,15 @@ defmodule Astraea.Arena do
   exceeds `limit`. Stops after `limit` nodes, so it is cheap on huge shared terms.
   """
   @spec tree_size_exceeds?(t(), term_id(), non_neg_integer()) :: boolean()
-  def tree_size_exceeds?(%__MODULE__{} = arena, term_id, limit),
-    do: count_nodes(arena, [term_id], limit + 1) == 0
+  def tree_size_exceeds?(%__MODULE__{nodes: nodes}, term_id, limit),
+    do: count_nodes(nodes, [term_id], limit + 1) == 0
 
   # Counts down `budget` per node over a work list; 0 means the budget ran out.
-  defp count_nodes(_arena, _stack, 0), do: 0
-  defp count_nodes(_arena, [], budget), do: budget
+  defp count_nodes(_nodes, _stack, 0), do: 0
+  defp count_nodes(_nodes, [], budget), do: budget
 
-  defp count_nodes(arena, [id | rest], budget) do
-    {tag, _flags, _ty_id, left, right} = get_node(arena, id)
+  defp count_nodes(nodes, [id | rest], budget) do
+    {tag, _flags, _ty_id, left, right} = Map.fetch!(nodes, id)
 
     stack =
       case tag do
@@ -1272,7 +1576,7 @@ defmodule Astraea.Arena do
         _ -> rest
       end
 
-    count_nodes(arena, stack, budget - 1)
+    count_nodes(nodes, stack, budget - 1)
   end
 
   @doc """
@@ -1288,7 +1592,7 @@ defmodule Astraea.Arena do
   end
 
   # Computed once per node when it is interned; children are interned first.
-  defp node_kbo_meta(arena, {tag, _flags, _ty_id, left, right}) do
+  defp node_kbo_meta(arena, meta, {tag, flags, _ty_id, left, right}) do
     case tag do
       @tag_fvar ->
         {1, %{left => 1}}
@@ -1297,27 +1601,77 @@ defmodule Astraea.Arena do
         {1, %{}}
 
       @tag_not ->
-        {w, v} = term_weight_and_vars(arena, left)
+        {w, v} = fetch_kbo_meta(arena, meta, left)
         {1 + w, v}
 
       t when t in [@tag_lam, @tag_forall] ->
-        {w, v} = term_weight_and_vars(arena, right)
+        {w, v} = fetch_kbo_meta(arena, meta, right)
         {1 + w, v}
 
       t when t in [@tag_app, @tag_eq, @tag_or] ->
-        {wl, vl} = term_weight_and_vars(arena, left)
-        {wr, vr} = term_weight_and_vars(arena, right)
-        {1 + wl + wr, merge_vars(vl, vr)}
+        if band(flags, @flag_has_fvar) == 0 do
+          {wl, _} = fetch_kbo_meta(arena, meta, left)
+          {wr, _} = fetch_kbo_meta(arena, meta, right)
+          {1 + wl + wr, %{}}
+        else
+          {wl, vl} = fetch_kbo_meta(arena, meta, left)
+          {wr, vr} = fetch_kbo_meta(arena, meta, right)
+          {1 + wl + wr, merge_vars(vl, vr)}
+        end
+    end
+  end
+
+  defp fetch_kbo_meta(arena, meta, id) do
+    case meta do
+      %{^id => wv} -> wv
+      _ -> walk_weight_and_vars(arena, id)
     end
   end
 
   defp merge_vars(vl, vr) when map_size(vl) == 0, do: vr
   defp merge_vars(vl, vr) when map_size(vr) == 0, do: vl
-  defp merge_vars(vl, vr), do: Map.merge(vl, vr, fn _k, c1, c2 -> c1 + c2 end)
+
+  defp merge_vars(vl, vr) when map_size(vl) == 1 do
+    {k, c, _} = :maps.next(:maps.iterator(vl))
+
+    case vr do
+      %{^k => c2} -> Map.put(vr, k, c + c2)
+      _ -> Map.put(vr, k, c)
+    end
+  end
+
+  defp merge_vars(vl, vr) when map_size(vr) == 1 do
+    {k, c, _} = :maps.next(:maps.iterator(vr))
+
+    case vl do
+      %{^k => c2} -> Map.put(vl, k, c + c2)
+      _ -> Map.put(vl, k, c)
+    end
+  end
+
+  defp merge_vars(vl, vr) do
+    if map_size(vl) <= map_size(vr) do
+      merge_vars_iter(:maps.next(:maps.iterator(vl)), vr)
+    else
+      merge_vars_iter(:maps.next(:maps.iterator(vr)), vl)
+    end
+  end
+
+  defp merge_vars_iter(:none, acc), do: acc
+
+  defp merge_vars_iter({k, c, iter}, acc) do
+    acc =
+      case acc do
+        %{^k => c2} -> Map.put(acc, k, c + c2)
+        _ -> Map.put(acc, k, c)
+      end
+
+    merge_vars_iter(:maps.next(iter), acc)
+  end
 
   # The reference walk, for arenas whose nodes lack `kbo_meta`.
   defp walk_weight_and_vars(arena, term_id) do
-    {tag, _flags, _ty_id, left, right} = get_node(arena, term_id)
+    {tag, _flags, _ty_id, left, right} = Map.fetch!(arena.nodes, term_id)
 
     case tag do
       @tag_fvar ->
@@ -1340,7 +1694,7 @@ defmodule Astraea.Arena do
       t when t in [@tag_app, @tag_eq, @tag_or] ->
         {wl, vl} = term_weight_and_vars(arena, left)
         {wr, vr} = term_weight_and_vars(arena, right)
-        {1 + wl + wr, Map.merge(vl, vr, fn _k, c1, c2 -> c1 + c2 end)}
+        {1 + wl + wr, merge_vars(vl, vr)}
     end
   end
 
@@ -1355,17 +1709,14 @@ defmodule Astraea.Arena do
     {ws, vs} = term_weight_and_vars(arena, s_id)
     {wt, vt} = term_weight_and_vars(arena, t_id)
 
-    s_ge_t = vars_dominate?(vs, vt)
-    t_ge_s = vars_dominate?(vt, vs)
-
     cond do
-      s_ge_t and ws > wt ->
-        :gt
+      ws > wt ->
+        if vars_dominate?(vs, vt), do: :gt, else: :inc
 
-      t_ge_s and wt > ws ->
-        :lt
+      wt > ws ->
+        if vars_dominate?(vt, vs), do: :lt, else: :inc
 
-      s_ge_t and t_ge_s and ws == wt ->
+      vs == vt ->
         kbo_lex(arena, s_id, t_id)
 
       true ->
@@ -1373,13 +1724,29 @@ defmodule Astraea.Arena do
     end
   end
 
+  defp vars_dominate?(_v_big, v_small) when map_size(v_small) == 0, do: true
+
+  defp vars_dominate?(v_big, v_small) when map_size(v_big) < map_size(v_small), do: false
+
   defp vars_dominate?(v_big, v_small) do
-    Enum.all?(v_small, fn {var, count} -> Map.get(v_big, var, 0) >= count end)
+    vars_dominate_iter?(v_big, :maps.next(:maps.iterator(v_small)))
   end
 
-  defp kbo_lex(%__MODULE__{} = arena, s_id, t_id) do
-    {ts, _, _, ls, rs} = get_node(arena, s_id)
-    {tt, _, _, lt, rt} = get_node(arena, t_id)
+  defp vars_dominate_iter?(_v_big, :none), do: true
+
+  defp vars_dominate_iter?(v_big, {var, count, iter}) do
+    case v_big do
+      %{^var => big_count} when big_count >= count ->
+        vars_dominate_iter?(v_big, :maps.next(iter))
+
+      _ ->
+        false
+    end
+  end
+
+  defp kbo_lex(%__MODULE__{nodes: nodes} = arena, s_id, t_id) do
+    {ts, _, _, ls, rs} = Map.fetch!(nodes, s_id)
+    {tt, _, _, lt, rt} = Map.fetch!(nodes, t_id)
 
     cond do
       ts != tt ->
@@ -1413,16 +1780,16 @@ defmodule Astraea.Arena do
     end
   end
 
+  @zero_fv {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+
   @doc """
   Computes a 16-lane u32 feature vector (`FVIndex`) for SIMD forward/backward
   subsumption filtering (Schulz 2013).
   """
   @spec feature_vector(t(), term_id()) :: [non_neg_integer()]
-  def feature_vector(%__MODULE__{} = arena, term_id) do
-    counts = :counters.new(16, [:atomics])
-    depth = walk_fv(arena, term_id, counts)
-    :counters.put(counts, 2, depth)
-    for i <- 1..16, do: :counters.get(counts, i)
+  def feature_vector(%__MODULE__{nodes: nodes}, term_id) do
+    {depth, acc} = walk_fv(nodes, term_id, @zero_fv)
+    Tuple.to_list(put_elem(acc, 1, depth))
   end
 
   @spec fv_subsumes?([non_neg_integer()], [non_neg_integer()]) :: boolean()
@@ -1431,33 +1798,38 @@ defmodule Astraea.Arena do
     |> Enum.all?()
   end
 
-  defp walk_fv(%__MODULE__{} = arena, term_id, counts) do
-    {tag, _flags, _ty_id, left, right} = get_node(arena, term_id)
-    :counters.add(counts, 1, 1)
+  defp walk_fv(nodes, term_id, acc) do
+    {tag, _flags, _ty_id, left, right} = Map.fetch!(nodes, term_id)
+    acc = put_elem(acc, 0, elem(acc, 0) + 1)
 
-    if tag >= 1 and tag <= 11 do
-      :counters.add(counts, tag + 2, 1)
-    end
+    acc =
+      if tag >= 1 and tag <= 11 do
+        idx = tag + 1
+        put_elem(acc, idx, elem(acc, idx) + 1)
+      else
+        acc
+      end
 
     case tag do
       @tag_const ->
-        bucket = 14 + rem(left, 3)
-        :counters.add(counts, bucket, 1)
-        1
+        bucket = 13 + rem(left, 3)
+        {1, put_elem(acc, bucket, elem(acc, bucket) + 1)}
 
       t when t in [@tag_bvar, @tag_fvar, @tag_comb, @tag_skolem] ->
-        1
+        {1, acc}
 
       @tag_not ->
-        1 + walk_fv(arena, left, counts)
+        {d, acc} = walk_fv(nodes, left, acc)
+        {1 + d, acc}
 
       t when t in [@tag_lam, @tag_forall] ->
-        1 + walk_fv(arena, right, counts)
+        {d, acc} = walk_fv(nodes, right, acc)
+        {1 + d, acc}
 
       t when t in [@tag_app, @tag_eq, @tag_or] ->
-        dl = walk_fv(arena, left, counts)
-        dr = walk_fv(arena, right, counts)
-        1 + max(dl, dr)
+        {dl, acc} = walk_fv(nodes, left, acc)
+        {dr, acc} = walk_fv(nodes, right, acc)
+        {1 + max(dl, dr), acc}
     end
   end
 
@@ -1481,7 +1853,14 @@ defmodule Astraea.Arena do
   def mk_skolem(%__MODULE__{} = arena, quantified_predicate_id, skolem_ty) do
     {arena, ty_id} = intern_type(arena, skolem_ty)
     sk_hash = skolem_hash(arena, quantified_predicate_id)
-    intern_node(arena, @tag_skolem, 0, ty_id, sk_hash, quantified_predicate_id)
+    intern_node(arena, @tag_skolem, @flag_has_skolem, ty_id, sk_hash, quantified_predicate_id)
+  end
+
+  @doc "Returns true iff `term_id` contains a Skolem symbol (O(1) flag test)."
+  @spec has_skolem?(t(), term_id()) :: boolean()
+  def has_skolem?(%__MODULE__{} = arena, term_id) do
+    {_tag, flags, _ty, _l, _r} = get_node(arena, term_id)
+    band(flags, @flag_has_skolem) != 0
   end
 
   @doc """

@@ -114,15 +114,24 @@ defmodule Astraea.Engine.DiscriminationTree do
         []
 
       {:ok, root} ->
-        arena
-        |> retrieve(root, [target], [])
-        |> Enum.sort(:desc)
-        |> Enum.dedup()
-        |> Enum.map(fn seq -> elem(Map.fetch!(index.entries, seq), 2) end)
+        case retrieve(arena, root, [target], []) do
+          [] ->
+            []
+
+          [seq] ->
+            [elem(Map.fetch!(index.entries, seq), 2)]
+
+          seqs ->
+            seqs
+            |> Enum.sort(:desc)
+            |> Enum.dedup()
+            |> Enum.map(fn seq -> elem(Map.fetch!(index.entries, seq), 2) end)
+        end
     end
   end
 
   defp retrieve(_arena, {seqs, _kids}, [], acc), do: seqs ++ acc
+  defp retrieve(_arena, {_seqs, kids}, _stack, acc) when map_size(kids) == 0, do: acc
 
   defp retrieve(arena, {_seqs, kids}, [term | rest], acc) do
     {tag, _flags, ty, left, right} = Arena.get_node(arena, term)

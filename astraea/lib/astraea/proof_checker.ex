@@ -753,41 +753,89 @@ defmodule Astraea.ProofChecker do
   """
   @spec replace_subterm(Arena.t(), Arena.term_id(), Arena.term_id(), Arena.term_id()) ::
           {Arena.t(), Arena.term_id()}
+  def replace_subterm(%Arena{} = arena, term_id, from_id, from_id), do: {arena, term_id}
+  def replace_subterm(%Arena{} = arena, term_id, term_id, to_id), do: {arena, to_id}
+
   def replace_subterm(%Arena{} = arena, term_id, from_id, to_id) do
-    if term_id == from_id do
-      {arena, to_id}
-    else
-      {tag, _flags, _ty_id, left, right} = Arena.get_node(arena, term_id)
+    {arena, res, _memo} = do_replace_subterm(arena, term_id, from_id, to_id, %{})
+    {arena, res}
+  end
 
-      case tag do
-        @tag_app ->
-          {arena, l2} = replace_subterm(arena, left, from_id, to_id)
-          {arena, r2} = replace_subterm(arena, right, from_id, to_id)
-          Arena.mk_app(arena, l2, r2)
+  defp do_replace_subterm(arena, term_id, term_id, to_id, memo), do: {arena, to_id, memo}
 
-        @tag_eq ->
-          {arena, l2} = replace_subterm(arena, left, from_id, to_id)
-          {arena, r2} = replace_subterm(arena, right, from_id, to_id)
-          Arena.mk_eq(arena, l2, r2)
+  defp do_replace_subterm(arena, term_id, from_id, to_id, memo) do
+    {tag, _flags, _ty_id, left, right} = Arena.get_node(arena, term_id)
 
-        @tag_or ->
-          {arena, l2} = replace_subterm(arena, left, from_id, to_id)
-          {arena, r2} = replace_subterm(arena, right, from_id, to_id)
-          Arena.mk_or(arena, l2, r2)
+    if tag in [@tag_app, @tag_eq, @tag_or, @tag_not, @tag_lam] do
+      key = {term_id, from_id, to_id}
 
-        @tag_not ->
-          {arena, l2} = replace_subterm(arena, left, from_id, to_id)
-          Arena.mk_not(arena, l2)
-
-        @tag_lam ->
-          {arena, from_s} = Arena.shift(arena, from_id, 1, 0)
-          {arena, to_s} = Arena.shift(arena, to_id, 1, 0)
-          {arena, b2} = replace_subterm(arena, right, from_s, to_s)
-          Arena.mk_lam(arena, left, b2)
+      case memo do
+        %{^key => cached} ->
+          {arena, cached, memo}
 
         _ ->
-          {arena, term_id}
+          {arena, res, memo} =
+            case tag do
+              @tag_app ->
+                {arena, l2, memo} = do_replace_subterm(arena, left, from_id, to_id, memo)
+                {arena, r2, memo} = do_replace_subterm(arena, right, from_id, to_id, memo)
+
+                if l2 == left and r2 == right do
+                  {arena, term_id, memo}
+                else
+                  {arena, res} = Arena.mk_app(arena, l2, r2)
+                  {arena, res, memo}
+                end
+
+              @tag_eq ->
+                {arena, l2, memo} = do_replace_subterm(arena, left, from_id, to_id, memo)
+                {arena, r2, memo} = do_replace_subterm(arena, right, from_id, to_id, memo)
+
+                if l2 == left and r2 == right do
+                  {arena, term_id, memo}
+                else
+                  {arena, res} = Arena.mk_eq(arena, l2, r2)
+                  {arena, res, memo}
+                end
+
+              @tag_or ->
+                {arena, l2, memo} = do_replace_subterm(arena, left, from_id, to_id, memo)
+                {arena, r2, memo} = do_replace_subterm(arena, right, from_id, to_id, memo)
+
+                if l2 == left and r2 == right do
+                  {arena, term_id, memo}
+                else
+                  {arena, res} = Arena.mk_or(arena, l2, r2)
+                  {arena, res, memo}
+                end
+
+              @tag_not ->
+                {arena, l2, memo} = do_replace_subterm(arena, left, from_id, to_id, memo)
+
+                if l2 == left do
+                  {arena, term_id, memo}
+                else
+                  {arena, res} = Arena.mk_not(arena, l2)
+                  {arena, res, memo}
+                end
+
+              @tag_lam ->
+                {arena, from_s} = Arena.shift(arena, from_id, 1, 0)
+                {arena, to_s} = Arena.shift(arena, to_id, 1, 0)
+                {arena, b2, memo} = do_replace_subterm(arena, right, from_s, to_s, memo)
+
+                if b2 == right do
+                  {arena, term_id, memo}
+                else
+                  {arena, res} = Arena.mk_lam(arena, left, b2)
+                  {arena, res, memo}
+                end
+            end
+
+          {arena, res, Map.put(memo, key, res)}
       end
+    else
+      {arena, term_id, memo}
     end
   end
 
