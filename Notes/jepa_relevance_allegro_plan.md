@@ -41,10 +41,17 @@ To check: whether the CUDA EXLA build in `~/.cache/xla` matches the 1080 Ti driv
 | Step | Script | Input | Output | Cost |
 |---|---|---|---|---|
 | J1a views | new `scripts/astraea_relevance_views.exs` | TPTP THF + FOF + TFF problems outside every evaluation manifest (about 5.3 k THF, 9.4 k FOF, 3.8 k TFF in v9.3.1; same exclusion rule as `make_train_split.py`) | per axiom: features of the formula and of its clauses (clausify a copy of the problem with that axiom alone; check that `Clausifier.clausify_with_info` keeps the clause-to-axiom link) | about 18 k problems; extraction ran at 1848 problems in a few minutes on 8 login cores, so one `small` job of 16 cores for under an hour |
-| J1b labels | `eprover --proof-object --cpu-limit=10 --auto` | FOF/TFF problems with rating < 1, outside the manifests (about 10 k) | proofs → `astraea_relevance_data.exs` unchanged (FOF lowers into the same arena) | about 28 CPU hours: array job, 4 slots × 3 GB per task (allegro-flame-bench memory), on `micro` in 1 h chunks or `small` when the opt queue is empty |
+| J1b labels | Astraea release (`bin/astraea -t 60 -p`, the 1-core schedule), then `eprover --proof-object --cpu-limit=10 --auto` only on problems Astraea does not prove | FOF/TFF/THF problems with rating < 1, outside the manifests (about 10 k FOF/TFF) | Astraea's TSTP proofs name their inputs with `file(Problem, Name)` like E's, so `astraea_relevance_data.exs` reads both; positives are the union of cores where both prove a problem | Astraea at 60 s: up to about 170 CPU hours for 10 k problems if nothing is solved early (most proofs take seconds); E on the remainder about 10 s each. Array job, 4 slots × 3 GB per task, on `micro` in 1 h chunks or `small` when the opt queue is empty |
 | J1c Mizar | MPTP2078 bushy and chainy, DeepMath | github.com/JUrban/MPTP2078, github.com/JUrban/deepmath | same extractor | download small; GPL-3.0 / CC-BY-SA, needs the user's OK (open decision 4 of the design note) |
 
 The TPTP subset is copied from armix (8.5 GB in all; only the FOF/TFF/THF problems and their includes go to scratch), as was done for the THF train split.
+
+Why Astraea first and E second:
+- **Same calculus.** Labels should say which axioms *Astraea* can use. In Entry 021, 358 of 1651 E cores timed out when Astraea re-proved them: an E core is not always an Astraea-usable core.
+- **State data.** Only Astraea runs give the in-loop data (given clauses, ancestor axioms) once the trace extension is approved. E gives only the final proof.
+- **Checked and Elixir-first.** Every Astraea proof passes the LCF ProofChecker, and no external tool is needed.
+- **Strength.** At 1 core 60 s Astraea solves 204/300 of Dev (opt12); E-HO solved 172 at 10 s, a different budget. Astraea has never been measured on FOF/TFF, so its FOF yield is unknown until J1b runs.
+- **E stays for the problems Astraea cannot prove.** Those are the ones where guidance should help most, and training only on what the prover already solves biases the data towards easy cases. E's cores there are labels, and the existing reconstruction pipeline (`External.Reconstruct`) turns them into Astraea traces where Astraea can re-prove the core.
 
 ### J2 Student variants (CPU, EXLA)
 
@@ -100,7 +107,7 @@ Only if a variant passes J4. Use 1 of the design note (static ranking replaces t
 | Week | Work | Compute |
 |---|---|---|
 | 1 | environment, J1a views, J2 A-C with 5-fold CV | < 1 node-day CPU |
-| 1-2 | J1b E labels, J2 D-E | about 28 CPU h + 1 node-day |
+| 1-2 | J1b Astraea then E labels, J2 D-E | up to about 200 CPU h + 1 node-day |
 | 2 | J3 T1 teacher and variant F | a few GPU-hours on 1080 Ti |
 | 3 | J4 decision; J5 only with go-ahead | Dev run via flame_bench, coordinated |
 
