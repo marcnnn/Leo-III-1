@@ -63,6 +63,21 @@ defmodule Astraea.Portfolio do
   @model_tags [:counter_satisfiable, :satisfiable]
   @external_tags [:proved_external | @model_tags]
 
+  # Clausifier options forwarded by `Astraea.Prover.prove_lowered/2` (plus `:premise_model`).
+  @clausify_keys [
+    :inline_bridges,
+    :unfold,
+    :renaming,
+    :renaming_threshold,
+    :leibniz_eq,
+    :andrews_eq,
+    :instantiate_sets,
+    :relevance_filter,
+    :sine,
+    :standard_sine,
+    :premise_model
+  ]
+
   @type strategy_spec :: {atom(), keyword()}
 
   @type result ::
@@ -261,6 +276,105 @@ defmodule Astraea.Portfolio do
     end
   end
 
+  @doc """
+  Returns a canonical cache key for the clausification options in `opts`.
+
+  Strategies with the same key produce identical `Astraea.Clausifier.clausify_with_info/2`
+  output for a given `%Astraea.TptpLower{}` problem and can share a single clausification.
+  """
+  @spec clausify_key(keyword()) :: tuple()
+  def clausify_key(opts) do
+    {
+      Keyword.get(opts, :sine_limit, 55),
+      Keyword.get(opts, :inline_bridges, false),
+      Keyword.get(opts, :unfold, :all),
+      Keyword.get(opts, :renaming, false),
+      Keyword.get(opts, :renaming_threshold, 0),
+      Keyword.get(opts, :leibniz_eq, true),
+      Keyword.get(opts, :andrews_eq, true),
+      Keyword.get(opts, :instantiate_sets, false),
+      Keyword.get(opts, :relevance_filter),
+      Keyword.get(opts, :sine),
+      Keyword.get(opts, :standard_sine, false),
+      Keyword.get(opts, :premise_model)
+    }
+  end
+
+  defp clausify_opts(%TptpLower{} = lowered, opts) do
+    base = [sine_limit: Keyword.get(opts, :sine_limit, 55)] ++ Keyword.take(opts, @clausify_keys)
+
+    if lowered.axiom_counts,
+      do: Keyword.put(base, :axiom_counts, lowered.axiom_counts),
+      else: base
+  end
+
+  defp lookup_cache(nil, _key), do: :miss
+
+  defp lookup_cache(cache, key) do
+    case :ets.lookup(cache, key) do
+      [{^key, pre}] -> {:ok, pre}
+      [] -> :miss
+    end
+  rescue
+    ArgumentError -> :miss
+  end
+
+  defp put_cache(nil, _key, _pre), do: :ok
+
+  defp put_cache(cache, key, pre) do
+    :ets.insert(cache, {key, pre})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp ensure_preclausified(opts, lowered, cache) do
+    if Keyword.has_key?(opts, :preclausified) do
+      opts
+    else
+      key = clausify_key(opts)
+
+      pre =
+        case lookup_cache(cache, key) do
+          {:ok, cached} ->
+            cached
+
+          :miss ->
+            computed = Clausifier.clausify_with_info(lowered, clausify_opts(lowered, opts))
+            put_cache(cache, key, computed)
+            computed
+        end
+
+      Keyword.put(opts, :preclausified, pre)
+    end
+  end
+
+  defp await_clausify(c_ref, c_pid, deadline_ms) do
+    mon_ref = Process.monitor(c_pid)
+    rem_ms = max(deadline_ms - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^c_ref, {:ok, pre}} ->
+        Process.demonitor(mon_ref, [:flush])
+        {:ok, pre}
+
+      {^c_ref, :fallback} ->
+        Process.demonitor(mon_ref, [:flush])
+        :fallback
+
+      {:DOWN, ^mon_ref, :process, ^c_pid, _reason} ->
+        receive do
+          {^c_ref, {:ok, pre}} -> {:ok, pre}
+        after
+          0 -> :fallback
+        end
+    after
+      rem_ms ->
+        Process.demonitor(mon_ref, [:flush])
+        :timeout
+    end
+  end
+
   defp do_prove_lowered(%TptpLower{} = lowered, opts) do
     timeout_ms = Keyword.get(opts, :timeout_ms, 2_500)
     strategies = Keyword.get(opts, :strategies, default_strategies())
@@ -298,21 +412,149 @@ defmodule Astraea.Portfolio do
         dir
       end
 
-    internal_workers =
-      Map.new(strategies, fn {strat_name, strat_opts} ->
+    {cache, owned_cache?} =
+      case Keyword.fetch(opts, :clausify_cache) do
+        {:ok, tid} ->
+          {tid, false}
+
+        :error when strategies != [] ->
+          {:ets.new(:astraea_clausify_cache, [:set, :public, read_concurrency: true]), true}
+
+        :error ->
+          {nil, false}
+      end
+
+    base_worker_opts = Keyword.delete(opts, :clausify_cache)
+
+    prepared =
+      Enum.map(strategies, fn {strat_name, strat_opts} ->
         merged_opts =
-          opts
+          base_worker_opts
           |> Keyword.merge(strat_opts)
           |> Keyword.put(:timeout_ms, timeout_ms)
 
-        {pid, mon_ref} =
-          spawn_monitor(fn ->
-            res = lowered |> prove_relaxing(merged_opts, deadline_ms) |> model_answer(conjecture?)
-            send(parent, {race_ref, self(), strat_name, res})
-          end)
+        plan =
+          if Keyword.has_key?(merged_opts, :preclausified) do
+            {:ready, merged_opts}
+          else
+            key = clausify_key(merged_opts)
 
-        {pid, {mon_ref, strat_name}}
+            case lookup_cache(cache, key) do
+              {:ok, pre} -> {:ready, Keyword.put(merged_opts, :preclausified, pre)}
+              :miss -> {:miss, key, merged_opts}
+            end
+          end
+
+        {strat_name, plan}
       end)
+
+    miss_groups =
+      Enum.reduce(prepared, %{}, fn
+        {_name, {:miss, key, merged_opts}}, acc ->
+          Map.update(acc, key, {1, merged_opts}, fn {n, rep} -> {n + 1, rep} end)
+
+        _, acc ->
+          acc
+      end)
+
+    # For any uncached clausify_key shared by 2+ strategies in this slice, run one
+    # independent clausifier process per key so siblings share the result without
+    # blocking strategies that use a different clausify_key.
+    {clausifier_map, clausifier_pids} =
+      Enum.reduce(miss_groups, {%{}, []}, fn
+        {key, {count, rep_opts}}, {map, pids} when count >= 2 ->
+          c_ref = make_ref()
+          c_opts = clausify_opts(lowered, rep_opts)
+
+          c_pid =
+            spawn(fn ->
+              result =
+                try do
+                  pre = Clausifier.clausify_with_info(lowered, c_opts)
+                  put_cache(cache, key, pre)
+                  {:ok, pre}
+                catch
+                  _, _ -> :fallback
+                end
+
+              receive do
+                {^c_ref, waiter_pids} ->
+                  Enum.each(waiter_pids, &send(&1, {c_ref, result}))
+              end
+            end)
+
+          {Map.put(map, key, {c_ref, c_pid}), [c_pid | pids]}
+
+        _, acc ->
+          acc
+      end)
+
+    {internal_workers, waiters_by_key} =
+      Enum.reduce(prepared, {%{}, %{}}, fn {strat_name, plan}, {workers_acc, waiters_acc} ->
+        case plan do
+          {:ready, merged_opts} ->
+            {pid, mon_ref} =
+              spawn_monitor(fn ->
+                res =
+                  lowered
+                  |> prove_relaxing(merged_opts, deadline_ms, cache)
+                  |> model_answer(conjecture?)
+
+                send(parent, {race_ref, self(), strat_name, res})
+              end)
+
+            {Map.put(workers_acc, pid, {mon_ref, strat_name}), waiters_acc}
+
+          {:miss, key, merged_opts} ->
+            case Map.fetch(clausifier_map, key) do
+              {:ok, {c_ref, c_pid}} ->
+                {pid, mon_ref} =
+                  spawn_monitor(fn ->
+                    res =
+                      case await_clausify(c_ref, c_pid, deadline_ms) do
+                        {:ok, pre} ->
+                          lowered
+                          |> prove_relaxing(
+                            Keyword.put(merged_opts, :preclausified, pre),
+                            deadline_ms,
+                            cache
+                          )
+                          |> model_answer(conjecture?)
+
+                        :fallback ->
+                          lowered
+                          |> prove_relaxing(merged_opts, deadline_ms, cache)
+                          |> model_answer(conjecture?)
+
+                        :timeout ->
+                          {:resource_out, %{iterations: 0}}
+                      end
+
+                    send(parent, {race_ref, self(), strat_name, res})
+                  end)
+
+                {Map.put(workers_acc, pid, {mon_ref, strat_name}),
+                 Map.update(waiters_acc, key, [pid], &[pid | &1])}
+
+              :error ->
+                {pid, mon_ref} =
+                  spawn_monitor(fn ->
+                    res =
+                      lowered
+                      |> prove_relaxing(merged_opts, deadline_ms, cache)
+                      |> model_answer(conjecture?)
+
+                    send(parent, {race_ref, self(), strat_name, res})
+                  end)
+
+                {Map.put(workers_acc, pid, {mon_ref, strat_name}), waiters_acc}
+            end
+        end
+      end)
+
+    Enum.each(clausifier_map, fn {key, {c_ref, c_pid}} ->
+      send(c_pid, {c_ref, Map.get(waiters_by_key, key, [])})
+    end)
 
     if Keyword.get(opts, :lemma_bus, false),
       do: LemmaBus.connect(Map.keys(internal_workers))
@@ -354,7 +596,10 @@ defmodule Astraea.Portfolio do
       try do
         await_race(race_ref, workers, deadline_ms, nil, policy)
       after
+        shutdown_workers(workers)
+        Enum.each(clausifier_pids, &Process.exit(&1, :kill))
         if tmp_dir, do: File.rm_rf(tmp_dir)
+        if owned_cache?, do: :ets.delete(cache)
       end
 
     case race_result do
@@ -416,9 +661,11 @@ defmodule Astraea.Portfolio do
   # A strategy that saturates incompletely (SInE, clause limits, unification bounds)
   # with time left restarts with relaxed limits (`relax/1`), at most `:relax_rounds`
   # times (default 2), instead of idling until the deadline.
-  defp prove_relaxing(lowered, opts, deadline_ms) do
+  defp prove_relaxing(lowered, opts, deadline_ms, cache) do
     opts =
-      Keyword.put(opts, :timeout_ms, max(deadline_ms - System.monotonic_time(:millisecond), 0))
+      opts
+      |> ensure_preclausified(lowered, cache)
+      |> Keyword.put(:timeout_ms, max(deadline_ms - System.monotonic_time(:millisecond), 0))
 
     rounds = Keyword.get(opts, :relax_rounds, 2)
 
@@ -429,7 +676,8 @@ defmodule Astraea.Portfolio do
             prove_relaxing(
               lowered,
               opts |> relax() |> Keyword.put(:relax_rounds, rounds - 1),
-              deadline_ms
+              deadline_ms,
+              cache
             ),
           else: res
 
@@ -445,6 +693,7 @@ defmodule Astraea.Portfolio do
     end
 
     opts
+    |> Keyword.delete(:preclausified)
     |> Keyword.merge(sine_limit: nil, sine: nil, relevance_filter: nil)
     |> Keyword.update(:max_clause_lits, :infinity, double)
     |> Keyword.update(:max_clause_weight, :infinity, double)
@@ -577,7 +826,14 @@ defmodule Astraea.Portfolio do
 
     recon_opts =
       opts
-      |> Keyword.drop([:external, :external_policy, :strategies, :cooperate])
+      |> Keyword.drop([
+        :external,
+        :external_policy,
+        :strategies,
+        :cooperate,
+        :clausify_cache,
+        :preclausified
+      ])
       |> Keyword.put(:timeout_ms, remaining)
 
     case reconstruct.(core, recon_opts) do

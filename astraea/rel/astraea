@@ -1,9 +1,61 @@
 #!/bin/sh
 # Leo-III compatible command line of the Astraea release: `astraea problem.p -t 60 -p`.
-# Boots the release in `eval` mode (no application start-up beyond Astraea's own)
-# and runs `Astraea.CLI.main/1` on the arguments.
+# Launches bundled ERTS directly with `start_clean` in interactive mode (avoiding eager
+# loading of unused `nx` beams, the `astraea_release eval` shell wrapper, and runtime
+# Elixir compilation via `Code.eval_string`), falling back to `astraea_release eval`
+# when the direct boot layout is absent.
 set -e
-SELF=$(readlink "$0" || true)
-if [ -z "$SELF" ]; then SELF="$0"; fi
-BIN_DIR=$(cd "$(dirname "$SELF")" && pwd -P)
+
+SCRIPT="$0"
+while [ -h "$SCRIPT" ]; do
+  DIR=$(CDPATH='' cd -P "$(dirname "$SCRIPT")" && pwd -P)
+  TARGET=$(readlink "$SCRIPT")
+  case "$TARGET" in
+    /*) SCRIPT="$TARGET" ;;
+    *)  SCRIPT="$DIR/$TARGET" ;;
+  esac
+done
+
+BIN_DIR=$(CDPATH='' cd -P "$(dirname "$SCRIPT")" && pwd -P)
+RELEASE_ROOT=$(CDPATH='' cd -P "$BIN_DIR/.." && pwd -P)
+START_ERL="$RELEASE_ROOT/releases/start_erl.data"
+
+if [ -r "$START_ERL" ]; then
+  read -r ERTS_VSN REL_VSN < "$START_ERL" || true
+  RELEASE_VSN="${RELEASE_VSN:-$REL_VSN}"
+  RELEASE_NAME="${RELEASE_NAME:-astraea}"
+  RELEASE_COMMAND="${RELEASE_COMMAND:-eval}"
+  REL_VSN_DIR="$RELEASE_ROOT/releases/$RELEASE_VSN"
+  ERL_BIN="$RELEASE_ROOT/erts-$ERTS_VSN/bin/erl"
+
+  export RELEASE_ROOT RELEASE_NAME RELEASE_VSN RELEASE_COMMAND
+
+  if [ -r "$REL_VSN_DIR/env.sh" ]; then
+    . "$REL_VSN_DIR/env.sh"
+  fi
+
+  BOOT="$REL_VSN_DIR/${RELEASE_BOOT_SCRIPT_CLEAN:-start_clean}"
+  SYS_CONFIG="${RELEASE_SYS_CONFIG:-$REL_VSN_DIR/sys}"
+  VM_ARGS="${RELEASE_VM_ARGS:-$REL_VSN_DIR/vm.args}"
+  RELEASE_MODE="${RELEASE_MODE:-interactive}"
+
+  if [ -x "$ERL_BIN" ] && [ -f "$BOOT.boot" ] && [ -f "$SYS_CONFIG.config" ] && [ -f "$VM_ARGS" ]; then
+    # Default to a larger initial heap (+hms 65536 words ~= 512 KB) to avoid
+    # minor-GC churn during parsing/clausification; vm.args, ELIXIR_ERL_OPTIONS,
+    # ERL_FLAGS, and ERL_ZFLAGS follow and may override it.
+    # shellcheck disable=SC2086
+    exec "$ERL_BIN" \
+      -boot "$BOOT" \
+      -boot_var RELEASE_LIB "$RELEASE_ROOT/lib" \
+      -mode "$RELEASE_MODE" \
+      -noshell \
+      +hms 65536 \
+      -config "$SYS_CONFIG" \
+      -args_file "$VM_ARGS" \
+      $ELIXIR_ERL_OPTIONS \
+      -eval "'Elixir.Astraea.CLI':main([unicode:characters_to_binary(A) || A <- init:get_plain_arguments()]), erlang:halt(0)." \
+      -extra "$@"
+  fi
+fi
+
 exec "$BIN_DIR/astraea_release" eval "Astraea.CLI.main(System.argv())" "$@"

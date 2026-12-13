@@ -21,13 +21,15 @@ defmodule Astraea.MixProject do
     [
       astraea: [
         include_executables_for: [:unix],
+        strip_beams: true,
+        applications: [sasl: :none],
         steps: [:assemble, &cli_launcher/1]
       ]
     ]
   end
 
   # Moves the release script to `bin/astraea_release` and installs `rel/astraea`
-  # as `bin/astraea`, which runs `Astraea.CLI.main/1` through `eval`.
+  # as `bin/astraea`, which boots ERTS directly into `Astraea.CLI.main/1`.
   defp cli_launcher(%Mix.Release{path: path} = release) do
     bin = Path.join(path, "bin")
     File.rename!(Path.join(bin, "astraea"), Path.join(bin, "astraea_release"))
@@ -45,11 +47,11 @@ defmodule Astraea.MixProject do
   defp deps do
     base = [
       {:tptp, "~> 0.3.0"},
-      {:rustler, "~> 0.36"},
+      {:rustler, "~> 0.36", runtime: false},
       {:muontrap, "~> 2.0"},
       {:jason, "~> 1.4"},
       {:stream_data, "~> 1.1", only: [:dev, :test]},
-      {:benchee, "~> 1.3"},
+      {:benchee, "~> 1.3", runtime: false},
       {:nx, "~> 1.0"}
     ]
 

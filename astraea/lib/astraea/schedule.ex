@@ -60,6 +60,20 @@ defmodule Astraea.Schedule do
     :induction
   ]
 
+  # Longer one-core runs (> `@short_limit_ms`) open with a quick burst of
+  # `@short_six` (share 0.25 each; ~15.7 s total at 60 s), followed by
+  # model-finding saturation (`:complete_saturation`), deep runs of
+  # `:goal_standard` and `:broad_breadth`, `:fluid`, and then the remaining
+  # `strategies/0` tail. Phase 1 + Phase 2 shares sum to 5.60 so all 10 slices
+  # fit within a 60 s budget.
+  @long_one_core_quick_share 0.25
+  @long_one_core_phase2 [
+    {:complete_saturation, 0.7},
+    {:goal_standard, 1.8},
+    {:broad_breadth, 1.2},
+    {:fluid, 0.4}
+  ]
+
   # Iteration limits of the deeper strategies after the first slice.
   @deep_iterations 2_000
   @deeper_iterations 10_000
@@ -298,11 +312,31 @@ defmodule Astraea.Schedule do
       Enum.map(strategies, fn strat -> %{strat | opts: Keyword.merge(strat.opts, overrides)} end)
 
     deadline = System.monotonic_time(:millisecond) + timeout_ms
-    run(lowered, strategies, cores, deadline, Keyword.put(opts, :min_slice_ms, min_slice_ms), nil)
+
+    {cache, owned_cache?} =
+      case Keyword.fetch(opts, :clausify_cache) do
+        {:ok, tid} ->
+          {tid, false}
+
+        :error ->
+          {:ets.new(:astraea_clausify_cache, [:set, :public, read_concurrency: true]), true}
+      end
+
+    run_opts =
+      opts
+      |> Keyword.put(:min_slice_ms, min_slice_ms)
+      |> Keyword.put(:clausify_cache, cache)
+
+    try do
+      run(lowered, strategies, cores, deadline, run_opts, nil)
+    after
+      if owned_cache?, do: :ets.delete(cache)
+    end
   end
 
   # The strategy list and slice unit when none is given: the fitted short sequence
-  # for one core and a short limit, else `strategies/0` in slices of `@min_slice_ms`.
+  # for one core and a short limit, the two-phase quick-burst + deep schedule for
+  # one core above `@short_limit_ms`, else `strategies/0` in slices of `@min_slice_ms`.
   defp default_schedule(timeout_ms, 1) when timeout_ms <= @short_limit_ms do
     names = if timeout_ms < @short_split_ms, do: @short_two, else: @short_six
     wide = Map.new(Portfolio.wide_strategies(18))
@@ -310,7 +344,32 @@ defmodule Astraea.Schedule do
     {short, max(div(timeout_ms, length(short)), 1)}
   end
 
+  defp default_schedule(timeout_ms, 1) when timeout_ms > @short_limit_ms do
+    {long_one_core_strategies(), @min_slice_ms}
+  end
+
   defp default_schedule(_timeout_ms, _cores), do: {strategies(), @min_slice_ms}
+
+  defp long_one_core_strategies do
+    wide = Map.new(Portfolio.wide_strategies(18))
+    base_strategies = strategies()
+    by_name = Map.new(base_strategies, &{&1.name, &1})
+
+    phase1 =
+      for name <- @short_six do
+        %{name: name, share: @long_one_core_quick_share, opts: Map.fetch!(wide, name)}
+      end
+
+    phase2 =
+      for {name, share} <- @long_one_core_phase2 do
+        %{Map.fetch!(by_name, name) | share: share}
+      end
+
+    used = MapSet.new(Enum.map(phase1 ++ phase2, & &1.name))
+    tail = Enum.reject(base_strategies, &MapSet.member?(used, &1.name))
+
+    phase1 ++ phase2 ++ tail
+  end
 
   defp run(_lowered, [], _cores, _deadline, _opts, best), do: finish(best)
 
@@ -326,7 +385,11 @@ defmodule Astraea.Schedule do
 
         result = Portfolio.prove_lowered(lowered, slice_opts)
         rest = Enum.drop(strategies, length(slice.strategies))
-        opts = Keyword.delete(opts, :external)
+
+        opts =
+          opts
+          |> Keyword.delete(:external)
+          |> Keyword.put(:model_probe, false)
 
         if answer?(result, opts),
           do: result,
