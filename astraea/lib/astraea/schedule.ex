@@ -520,61 +520,92 @@ defmodule Astraea.Schedule do
     goal_opts = Map.fetch!(wide, :goal_standard)
 
     lead_burst =
-      if large_theory? do
-        [
-          %{name: :sine_tight_10, share: 0.15, opts: Keyword.put(goal_opts, :sine, "1.0;20;2")},
-          %{name: :sine_no_unfold, share: 0.35, opts: sine_no_unfold_opts(goal_opts)},
-          %{name: :sine_form_ll, share: 0.45, opts: sine_form_ll_opts(goal_opts)},
-          %{name: :sine_wide_no_unfold, share: 0.35, opts: sine_wide_no_unfold_opts(goal_opts)},
-          %{name: :sine_goal_med, share: 0.50, opts: sine_goal_med_opts(goal_opts)},
-          %{name: :sine_goal_av, share: 0.30, opts: sine_goal_av_opts(goal_opts)}
-        ]
-      else
-        [
-          %{name: :rename_shared_neg, share: 0.25, opts: rename_shared_neg_opts(goal_opts)},
-          %{name: :unord_ren_ho, share: 0.25, opts: unord_ren_ho_opts(goal_opts)}
-        ]
+      cond do
+        huge_theory? ->
+          [
+            %{name: :sine_tight_10, share: 0.15, opts: Keyword.put(goal_opts, :sine, "1.0;20;2")},
+            %{name: :sine_no_unfold, share: 0.60, opts: sine_no_unfold_opts(goal_opts)},
+            %{name: :sine_form_ll, share: 0.60, opts: sine_form_ll_opts(goal_opts)},
+            %{name: :sine_wide_no_unfold, share: 0.35, opts: sine_wide_no_unfold_opts(goal_opts)},
+            %{name: :sine_goal_med, share: 0.50, opts: sine_goal_med_opts(goal_opts)},
+            %{name: :sine_goal_av, share: 0.30, opts: sine_goal_av_opts(goal_opts)}
+          ]
+
+        large_theory? ->
+          [
+            %{name: :sine_tight_10, share: 0.15, opts: Keyword.put(goal_opts, :sine, "1.0;20;2")},
+            %{name: :sine_no_unfold, share: 0.70, opts: sine_no_unfold_opts(goal_opts)},
+            %{name: :sine_form_ll, share: 0.85, opts: sine_form_ll_opts(goal_opts)},
+            %{name: :sine_wide_no_unfold, share: 0.35, opts: sine_wide_no_unfold_opts(goal_opts)},
+            %{name: :sine_goal_med, share: 0.50, opts: sine_goal_med_opts(goal_opts)},
+            %{name: :sine_goal_av, share: 0.30, opts: sine_goal_av_opts(goal_opts)}
+          ]
+
+        true ->
+          [
+            %{name: :rename_shared_neg, share: 0.25, opts: rename_shared_neg_opts(goal_opts)},
+            %{name: :unord_ren_ho, share: 0.25, opts: unord_ren_ho_opts(goal_opts)}
+          ]
       end
 
     phase1 =
-      for {name, share} <- @long_one_core_phase1 do
-        adj_share =
-          cond do
-            large_theory? and name == :eval_reflection -> share - 0.10
-            large_theory? and name == :induction -> share - 0.10
-            large_theory? and name == :tight_neg_select -> share - 0.10
-            large_theory? and name in [:inline_prim_subst, :broad_deep_unify, :wide_sine_weight] ->
-              share - 0.05
-            not large_theory? and name == :tight_neg_select -> share + 0.20
-            not large_theory? and name == :wide_sine_weight -> share - 0.10
-            true -> share
+      cond do
+        huge_theory? ->
+          [
+            %{name: :tight_neg_select, share: 0.30, opts: Map.fetch!(wide, :tight_neg_select)}
+          ]
+
+        large_theory? ->
+          for {name, share} <- @long_one_core_phase1,
+              name not in [:eval_reflection, :induction] do
+            adj_share =
+              case name do
+                :tight_neg_select -> share - 0.10
+                _ -> share - 0.05
+              end
+
+            %{name: name, share: adj_share, opts: Map.fetch!(wide, name)}
           end
 
-        %{name: name, share: adj_share, opts: Map.fetch!(wide, name)}
+        true ->
+          for {name, share} <- @long_one_core_phase1 do
+            adj_share =
+              cond do
+                name == :tight_neg_select -> share + 0.20
+                name == :wide_sine_weight -> share - 0.10
+                true -> share
+              end
+
+            %{name: name, share: adj_share, opts: Map.fetch!(wide, name)}
+          end
       end
 
     phase2 =
-      if huge_theory? do
-        [
-          %{name: :nosine_no_unfold, share: 1.80, opts: nosine_no_unfold_opts(goal_opts)},
-          %{Map.fetch!(by_name, :goal_standard) | share: 0.35},
-          %{Map.fetch!(by_name, :broad_breadth) | share: 0.25}
-        ]
-      else
-        for {name, share} <- @long_one_core_phase2 do
-          adj_share =
-            cond do
-              large_theory? and name == :complete_saturation -> share - 0.65
-              large_theory? and name == :goal_standard -> share - 0.45
-              large_theory? and name == :broad_breadth -> share - 0.35
-              large_theory? and name == :fluid -> share - 0.20
-              not large_theory? and name == :goal_standard -> share - 0.45
-              not large_theory? and name == :broad_breadth -> share - 0.15
-              true -> share
-            end
+      cond do
+        huge_theory? ->
+          [
+            %{name: :nosine_no_unfold, share: 2.50, opts: nosine_no_unfold_opts(goal_opts)},
+            %{Map.fetch!(by_name, :goal_standard) | share: 0.35}
+          ]
 
-          %{Map.fetch!(by_name, name) | share: adj_share}
-        end
+        large_theory? ->
+          [
+            %{Map.fetch!(by_name, :complete_saturation) | share: 0.25},
+            %{Map.fetch!(by_name, :goal_standard) | share: 1.00},
+            %{Map.fetch!(by_name, :broad_breadth) | share: 0.60}
+          ]
+
+        true ->
+          for {name, share} <- @long_one_core_phase2 do
+            adj_share =
+              cond do
+                name == :goal_standard -> share - 0.45
+                name == :broad_breadth -> share - 0.15
+                true -> share
+              end
+
+            %{Map.fetch!(by_name, name) | share: adj_share}
+          end
       end
 
     used = MapSet.new(Enum.map(lead_burst ++ phase1 ++ phase2, & &1.name))

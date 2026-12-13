@@ -233,7 +233,8 @@ defmodule Astraea.Clausifier do
 
     {arena, prep_axioms, term_levels} =
       Enum.reduce(selected_axioms, {arena, [], %{}}, fn {name, role, term_id}, {ar, acc, lv} ->
-        active_defs = if role == "hypothesis", do: bridge_def_map, else: def_map
+        active_defs =
+          if role in ["hypothesis", "peeled_hypothesis"], do: bridge_def_map, else: def_map
         {ar, norm_id} = preprocess_formula(ar, term_id, active_defs, eqs)
 
         lv =
@@ -609,7 +610,8 @@ defmodule Astraea.Clausifier do
     {peeled_hyps, new_conjs} =
       Enum.reduce(conjectures, {[], []}, fn {name, term_id}, {hyps, conjs} ->
         {h_list, goal_id} = peel_imp_chain(arena, term_id, def_map, [])
-        hyp_role = if length(h_list) <= @max_peeled_seed_hyps, do: "hypothesis", else: "axiom"
+        hyp_role =
+          if length(h_list) <= @max_peeled_seed_hyps, do: "hypothesis", else: "peeled_hypothesis"
 
         named_hyps =
           h_list
