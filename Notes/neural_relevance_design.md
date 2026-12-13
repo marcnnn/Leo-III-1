@@ -107,6 +107,35 @@ Problems for this project: the teachers read text, so their keys depend on names
 2. Second: (c) as the key encoder for the Lean/formal-papers library when the export exists, with the Nx student for queries and for new axioms.
 3. Last: (a), only as a regulariser if the graph network overfits.
 
+### 3.5 JEPA: using a pretrained transformer through latent prediction
+
+LeCun's Joint Embedding Predictive Architecture trains a predictor to map the embedding of one view of the data to the embedding of another view, with the loss in embedding space instead of on tokens. Two recent papers make it usable here:
+- **LLM-JEPA** (Huang, LeCun, Balestriero, ICLR 2026, arXiv 2509.14252; code github.com/rbalestr-lab/llm-jepa, licence not stated in the paper). Next-token loss plus λ times the cosine distance between Pred(Enc(view A)) and Enc(view B). Enc is the last-layer hidden state of the last token. The predictor is the same LLM with k appended [PRED] tokens (tied weights), and there is no separate target network. Views are paired data: natural language and regex (NL-RX), natural language and SQL (Spider), GSM8K. Fine-tuning gains on 1-8 B Llama-3, Gemma-2, OpenELM and OLMo models, e.g. NL-RX-SYNTH 57.3 → 71.5. Pre-training from scratch on NL-RX-SYNTH 54.4 → 60.6 (1 B model); the authors call the pre-training evidence preliminary. Training costs about one extra forward pass; inference costs nothing extra. Stated limitation: it needs "non-trivial views".
+- **LeJEPA** (Balestriero and LeCun, arXiv 2511.08544; code github.com/rbalestr-lab/lejepa). SIGReg pushes the embedding distribution towards an isotropic Gaussian, tested on random 1-D projections. That prevents collapse without negatives, stop-gradient, teacher-student or EMA, and leaves one trade-off hyperparameter. Shown on images only (ImageNet ViT-H/14 79% linear probe, stable up to 1.8 B parameters).
+
+No JEPA work on theorem proving or premise selection was found (search 2026-12-13).
+
+Why it fits this problem: premise selection already has JEPA shape. The relevance query is a predictor from the proof state to the embedding of the axiom the proof needs, Pred(Enc(state)) ≈ Enc(axiom). The InfoNCE bi-encoder of the prototype is the contrastive version. The JEPA version regresses to the target embedding and keeps the space healthy with SIGReg instead of negatives. More importantly, ATP has many free paired views, which is exactly what LLM-JEPA says it needs:
+
+| View A | View B | Source | Teaches |
+|---|---|---|---|
+| formula | its clauses after `Clausifier` | any TPTP problem, no proofs needed | invariance to clausification |
+| THF statement with names anonymised | the same statement named (Lean source text, docstring) | the planned Lean/formal-papers export | infer meaning from structure, for fresh constants |
+| goal (or proof state) | axioms the proof used | E/Vampire/Astraea proofs, MPTP, DeepMath | relevance itself |
+| parent clauses + inference rule | the conclusion | Astraea traces | a model of the calculus (LeCun's "world model": state + action → next state) |
+
+How a pretrained transformer comes in, offline only:
+1. **Teacher.** Fine-tune an open code LM (OLMo is one of the families LLM-JEPA used) with the LLM-JEPA loss on the pairs above, rendered as text. The anonymised-vs-named pair is the useful part for us: it forces the model to put a TPTP formula with meaningless names next to its meaningful Lean counterpart. The teacher then embeds every library axiom once (keys). GPU needed; data exists only once the Lean export exists.
+2. **Student.** The structural Nx encoder (B0 now, the graph network later) learns to predict the teacher's key for an axiom and the teacher's target embedding for a state. That is JEPA with a frozen target encoder, i.e. distillation into the teacher's space (the asymmetric design of 3.3 c). It runs in the prover; the transformer never does.
+3. **Without a teacher.** LeJEPA's SIGReg plus the formula-vs-clauses and goal-vs-premise views is a self-supervised and supervised objective for the structural encoder alone, trainable in Nx with EXLA on CPU, with data from all of TPTP and MPTP. This upgrades option (a): the objective then targets the embedding space the relevance score uses, not masked-token reconstruction.
+
+The world-model row (predict the embedding of a clause from its parents) is the closest match to LeCun's program, but it is per inference and therefore training signal only; scoring every inference with it in the loop is ruled out by the cost budget of 2.3.
+
+Verdict on JEPA: a good fit for the objective, unproven for this task.
+- Cheapest test (hours, Mac or allegro CPU, no new data): add the formula-vs-clauses JEPA loss with SIGReg to `scripts/astraea_relevance_train.exs` as an auxiliary term next to InfoNCE. Compare coverage@k on the same held-out split and seeds, with and without the term, anonymous-only channel.
+- Then the same over all of TPTP FOF/THF as pre-training (combines with 3.4 step 1).
+- The transformer teacher waits for the Lean export and a GPU; it is the step that can use a pretrained model's knowledge, but only for libraries whose names or source text carry meaning.
+
 ## 4. Evaluation plan
 
 1. **Offline** (this branch): full coverage@k (every core axiom of the external proof in the top k) on held-out train-split problems, against SInE replay, MePo replay and the PremiseModel retrained on the same split, for the goal-only query and for later proof states. Report the median k for full coverage and the counts at k = 16, 32, 55, 128, 256. The held-out set is small (section 5), so repeat over seeds and report ranges; only differences well outside the seed range count.
@@ -171,5 +200,7 @@ Reading:
 - Kühlwein et al., MaSh, ITP 2013; Blanchette et al., JAR 57(3), 2016
 - Gleiss and Suda, Layered Clause Selection for Saturation-based Theorem Proving (short version arXiv 2001.09705)
 - Suda, Improving ENIGMA-style Clause Selection While Learning From History, arXiv 2102.13564; Suda, Vampire With a Brain Is a Good ITP Hammer, arXiv 2102.03529
+- Huang, LeCun, Balestriero, LLM-JEPA: Large Language Models Meet Joint Embedding Predictive Architectures, arXiv 2509.14252 (ICLR 2026)
+- Balestriero and LeCun, LeJEPA, arXiv 2511.08544
 - Hernandez and Korovin, An Abstraction-Refinement Framework for Reasoning with Large Theories, IJCAR 2018
 - Model cards: Qwen/Qwen3-Embedding-0.6B, nomic-ai/CodeRankEmbed, BAAI/bge-base-en-v1.5, Salesforce/codet5p-110m-embedding
