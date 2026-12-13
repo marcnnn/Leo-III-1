@@ -41,7 +41,7 @@ To check: whether the CUDA EXLA build in `~/.cache/xla` matches the 1080 Ti driv
 | Step | Script | Input | Output | Cost |
 |---|---|---|---|---|
 | J1a views | new `scripts/astraea_relevance_views.exs` | TPTP THF + FOF + TFF problems outside every evaluation manifest (about 5.3 k THF, 9.4 k FOF, 3.8 k TFF in v9.3.1; same exclusion rule as `make_train_split.py`) | per axiom: features of the formula and of its clauses (clausify a copy of the problem with that axiom alone; check that `Clausifier.clausify_with_info` keeps the clause-to-axiom link) | about 18 k problems; extraction ran at 1848 problems in a few minutes on 8 login cores, so one `small` job of 16 cores for under an hour |
-| J1b labels | Astraea release (`bin/astraea -t 60 -p`, the 1-core schedule) only | FOF/TFF/THF problems with rating < 1, outside the manifests (about 10 k FOF/TFF) | Astraea's TSTP proofs name their inputs with `file(Problem, Name)`, so `astraea_relevance_data.exs` reads them unchanged | up to about 170 CPU hours for 10 k problems if every run times out (most proofs take seconds). Array job, 4 slots × 3 GB per task, on `micro` in 1 h chunks or `small` when the opt queue is empty |
+| J1b labels | Astraea release (`bin/astraea -t 20 -p`, the 1-core schedule) only | the eligible FOF/TFF population of the J0 sample (6526 FOF, 265 TF0, 1302 TF0 with arithmetic; Theorem/Unsatisfiable, rating < 1, outside every manifest and base name) plus the THF train split | Astraea's TSTP proofs name their inputs with `file(Problem, Name)`, so `astraea_relevance_data.exs` reads them unchanged | J0 measured 47% (FOF), 55% (TF0), 28% (TF0 arithmetic) at 60 s; expected about 3 500 proofs. 113 of 167 sample proofs took at most 1 s and 148 at most 10 s, so 20 s loses little: about 8 100 × 20 s ≤ 45 CPU hours, in practice about 30. Array job on `micro` in 1 h chunks; 2 GB per slot caps 7 of 360 sample runs, so give 3 GB |
 | J1c Mizar | MPTP2078 bushy and chainy, DeepMath | github.com/JUrban/MPTP2078, github.com/JUrban/deepmath | same extractor | download small; GPL-3.0 / CC-BY-SA, needs the user's OK (open decision 4 of the design note) |
 
 The TPTP subset is copied from armix (8.5 GB in all; only the FOF/TFF/THF problems and their includes go to scratch), as was done for the THF train split.
@@ -52,9 +52,22 @@ Labels come from Astraea only (user decision, 2026-12-13):
 - **Checked and Elixir-first.** Every proof passes the LCF ProofChecker; no external prover in the pipeline.
 - **Cost of the choice:** problems Astraea cannot prove give no labels, and those are where guidance should help most. So the gap to E is closed first (J0), and later DAgger-style rounds (train, re-run Astraea with the model, add the new proofs) widen the set.
 
-### J0 Prerequisite: close the gap to E
+### J0 Prerequisite: close the gap to E (first numbers in)
 
-A separate thread (branch `astraea-e-gap`) ranks what to fix in Astraea to close the gap to E on Dev/CASC THF, and measures Astraea vs E yield on a FOF/TFF sample. J1b starts after that, with the build that includes its fixes, and its FOF/TFF yield numbers set the J1b problem list and budget.
+A separate thread (branch `astraea-e-gap`) ranks what to fix in Astraea to close the gap to E. Its FOF/TFF yield on 360 sampled problems, opt12b (47270b6c) vs E 3.6.2 `--auto-schedule=1`, 1 core 60 s, allegro `micro`, 0 wrong, every Astraea proof LCF-checked (data: allegro `/data/scratch/marcni/egap/fo360_60s`):
+
+| Class (eligible population) | n | Astraea | E | union |
+|---|---:|---:|---:|---:|
+| FOF (6526) | 240 | 112 (47%) | 173 (72%) | 176 |
+| TF0 without arithmetic (265) | 80 | 44 (55%) | 53 (66%) | 53 |
+| TF0 with arithmetic (1302) | 40 | 11 (28%) | 2 | 12 |
+| total | 360 | 167 | 228 | 241 |
+
+The 74 E-only problems (40 triaged so far) are mostly premise selection in large FOF theories (7k-12k axioms; with E's core most are proved at once), then the clause limits of the main strategies (`max_clause_weight` 60, `max_clause_lits` 8), then equational FO search (REL, LAT, KLE, RNG).
+
+Consequence: with Astraea-only labels the problems a relevance model should help most (large FOF theories) produce no labels in round 0. This is the case for DAgger rounds: train on the ~3 500 Astraea proofs, use the model as Astraea's premise ranker on the unsolved large-theory problems, add the new proofs, retrain. Round 1 is the first real end-to-end test of the model, and it uses no E data. The THF train-split yield (600 problems, Astraea vs E-HO) is still running in J0.
+
+J1b starts with the build that includes J0's fixes.
 
 ### J2 Student variants (CPU, EXLA)
 
@@ -111,7 +124,8 @@ Only if a variant passes J4. Use 1 of the design note (static ranking replaces t
 |---|---|---|
 | 0 | J0 gap work (separate thread) | its own budget |
 | 1 | environment, J1a views, J2 A-C with 5-fold CV | < 1 node-day CPU |
-| 1-2 | J1b Astraea labels, J2 D-E | up to about 170 CPU h + 1 node-day |
+| 1-2 | J1b Astraea labels (20 s), J2 D-E | about 30-45 CPU h + 1 node-day |
+| 3 | DAgger round 1: the model ranks premises for unsolved large-theory FOF problems, re-run Astraea, retrain | about 30 CPU h |
 | 2 | J3 T1 teacher and variant F | a few GPU-hours on 1080 Ti |
 | 3 | J4 decision; J5 only with go-ahead | Dev run via flame_bench, coordinated |
 

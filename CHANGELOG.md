@@ -30,4 +30,4 @@ changed, the measured effect and the commit. Benchmark claims follow
   (`09917cb3`). Robustness verdict (Entry 028) and core + m results (`b0e0d30c`).
 - `Notes/jepa_relevance_allegro_plan.md`: allegro plan, phases J0-J5 (`52ca0947`).
   Training labels come from Astraea's own proofs only, after a separate thread closes
-  the gap to E (branch `astraea-e-gap`) (`7daebe02`, `b8cf7388`).
+  the gap to E (branch `astraea-e-gap`) (`7daebe02`, `b8cf7388`). J1b sized from the E-gap thread's FOF/TFF yield (Astraea 167 vs E 228 of 360 at 60 s; about 3 500 expected Astraea proofs at 20 s, about 30-45 CPU hours), plus a DAgger round 1 on the large-theory FOF problems that only E proves.
