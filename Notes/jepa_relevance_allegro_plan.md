@@ -90,13 +90,13 @@ The anonymised↔named pair waits for the Lean export.
 
 ### J4 Offline test
 
-Metric and report as now (`astraea_relevance_train.exs`): full coverage@k at k = 8, 16, 32, 55, 128 and the median k for full coverage, plus remaining-core coverage at later states. Baselines in every report: SInE replay, MePo replay, PremiseModel retrained on the same folds.
+Metric and report as now (`astraea_relevance_train.exs`): full coverage within core + 20 and core + 32 extras as the primary metric (proofs degrade beyond that, Entry 028), full coverage@k at k = 8, 16, 32, 55, 128 and the median k for full coverage, plus remaining-core coverage at later states. Baselines in every report: SInE replay, MePo replay, PremiseModel retrained on the same folds.
 
 A variant counts as better only if:
-- it beats A at k = 16, 32 and 55 in every seed, and
+- it beats A at core + 20 and core + 32 in every seed, and
 - the paired difference over the 383 cross-validated problems is significant (exact McNemar on "core covered at k", the test the Dev benchmarks use).
 
-The primary channel is anonymous-only, because that is what formal-papers' fresh constants will look like. Dev and Holdout stay untouched throughout J1-J4.
+A variant that passes is then checked end to end with `scripts/astraea_axiom_curve.exs` from branch `astraea-axiom-robustness` (core + its ranking) before any Dev run. The primary channel is anonymous-only, because that is what formal-papers' fresh constants will look like. Dev and Holdout stay untouched throughout J1-J4.
 
 ### J5 In-loop (needs go-ahead)
 

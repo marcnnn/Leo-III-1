@@ -442,7 +442,11 @@ ks = [8, 16, 32, 55, 64, 128, 256]
 
 static =
   for {label, f} <- rankers do
-    w = Enum.map(valid, fn r -> {tuple_size(r.axioms), worst.(r, f.(r), core_of.(r))} end)
+    w =
+      Enum.map(valid, fn r ->
+        {tuple_size(r.axioms), worst.(r, f.(r), core_of.(r)), length(core_of.(r))}
+      end)
+
     {label, w}
   end
 
@@ -462,11 +466,36 @@ lines =
     for {label, w} <- static do
       cells =
         Enum.map_join(ks, " | ", fn k ->
-          big = Enum.filter(w, fn {n, _} -> n > k end)
-          "#{Enum.count(big, fn {_, wr} -> wr <= k end)}/#{length(big)}"
+          big = Enum.filter(w, fn {n, _, _} -> n > k end)
+          "#{Enum.count(big, fn {_, wr, _} -> wr <= k end)}/#{length(big)}"
         end)
 
       "| #{label} | #{cells} | #{median.(Enum.map(w, &elem(&1, 1)))} |"
+    end
+
+# Core + m: proofs degrade beyond about 20-32 extra axioms (thesis log Entry 028),
+# so the bar is the whole core within its own size plus m.
+margins = [8, 20, 32]
+
+lines =
+  lines ++
+    [
+      "",
+      "## Full coverage within core + m (held-out)",
+      "",
+      "Cells: problems whose whole core is in the top (core size + m) / problems with more candidates than that.",
+      "",
+      "| Ranker | " <> Enum.map_join(margins, " | ", &"core+#{&1}") <> " |",
+      "|---|" <> String.duplicate("---|", length(margins))
+    ] ++
+    for {label, w} <- static do
+      cells =
+        Enum.map_join(margins, " | ", fn m ->
+          big = Enum.filter(w, fn {n, _, c} -> n > c + m end)
+          "#{Enum.count(big, fn {_, wr, c} -> wr <= c + m end)}/#{length(big)}"
+        end)
+
+      "| #{label} | #{cells} |"
     end
 
 # State-conditioned: later states of the held-out problems.

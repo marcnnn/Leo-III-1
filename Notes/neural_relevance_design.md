@@ -4,7 +4,18 @@ Status: design and offline prototype, 2026-12-13, branch `astraea-relevance-nn`.
 
 ## 1. Why, and what is already known
 
-SInE and `Astraea.Engine.PremiseModel` decide which axioms enter the search before the first inference. The System-One round (thesis log Entry 021) showed that a better static ranking alone did not convert into proofs: the PremiseModel kept the whole E core in its top 55 for 11 of 18 held-out problems (SInE 2 of 18), yet AGT029^1 timed out with core + 20 axioms and ITP124^1 with core + 6. The cause then was throughput (about 23 given clauses/s on ITP124^1). opt1-opt12 raised throughput 2.5-7x and Dev to 199-204/300 (1 core, 60 s), so that curve is stale. The axiom-robustness thread (branch `astraea-axiom-robustness`) is re-measuring it now. **Its verdict sets the priority of this work:** if Astraea now tolerates +20-60 irrelevant axioms, a better static ranking is enough and the in-loop parts below are a second step; if it still collapses at small k, relevance during search (activating axioms on demand) is the lever.
+SInE and `Astraea.Engine.PremiseModel` decide which axioms enter the search before the first inference. The System-One round (thesis log Entry 021) showed that a better static ranking alone did not convert into proofs: the PremiseModel kept the whole E core in its top 55 for 11 of 18 held-out problems (SInE 2 of 18), yet AGT029^1 timed out with core + 20 axioms and ITP124^1 with core + 6. The cause then was throughput (about 23 given clauses/s on ITP124^1). opt1-opt12 raised throughput 2.5-7x and Dev to 199-204/300 (1 core, 60 s), so that curve is stale. The axiom-robustness thread re-measured it at f53221cb (Entry 028 on branch `astraea-axiom-robustness`, script `scripts/astraea_axiom_curve.exs`; E core plus k extras ranked by the PremiseModel, `goal_standard` 10 s, armix):
+- Most Dev selection problems now break at +20-32 extras (Oct 2026: +6-20). ITP054^1 and ITP104^1 still prove at +64; ITP124^1 still fails at +6 on armix.
+- On 60 train-split problems with at least 60 axioms (51 proved on the bare core): 48 proved at +8, 44 at +32, 34 at +128, 24 on the full problem.
+- The profile is flat; at the cliff the cost per given clause rises about 10x from axioms combining, not from any single axiom.
+- No gain from the premise-level queue, `sos: true`, the goal queue, or PremiseModel top-N slices.
+- The remaining Dev gap to E/Vampire is 11 problems, of which only 2 are selection (ITP048^1, ITP143^1).
+
+Consequences for this work:
+- **On Dev, relevance is worth at most about 2 problems.** Its value is for large libraries (ITP, the Lean/formal-papers export).
+- **The binding metric is the whole core within core + 20-32 extras**, because proofs degrade beyond that. The offline report now includes full coverage@(core + m) for m = 8, 20, 32.
+- **Simple in-search relevance (the level queue) did nothing** at the new throughput, so uses 2-3 below need their own offline evidence first.
+- A ranker that clears the core + 20-32 bar can be checked end to end with `scripts/astraea_axiom_curve.exs` (mode `premise<N>` or with this ranking) before any Dev run.
 
 Proposal "part B": a query built from the proof state scores every library axiom,
 
@@ -139,7 +150,7 @@ Verdict on JEPA: a good fit for the objective, unproven for this task.
 
 ## 4. Evaluation plan
 
-1. **Offline** (this branch): full coverage@k (every core axiom of the external proof in the top k) on held-out train-split problems, against SInE replay, MePo replay and the PremiseModel retrained on the same split, for the goal-only query and for later proof states. Report the median k for full coverage and the counts at k = 16, 32, 55, 128, 256. The held-out set is small (section 5), so repeat over seeds and report ranges; only differences well outside the seed range count.
+1. **Offline** (this branch): full coverage@k (every core axiom of the external proof in the top k) on held-out train-split problems, against SInE replay, MePo replay and the PremiseModel retrained on the same split, for the goal-only query and for later proof states. Report the median k for full coverage, the counts at k = 16, 32, 55, 128, 256, and the primary metric, full coverage within core + 20 and core + 32 (section 1). The held-out set is small (section 5), so repeat over seeds and report ranges; only differences well outside the seed range count.
 2. **In the loop, behind a flag**, one use at a time (static ranking, then learned levels, then activation): Dev ITP and SEU problems first (the large theories), then full Dev, 1 core 60 s on allegro, paired exact McNemar against the same build without the flag, as the opt agent does. Schedule runs with the opt agent; never compete for its nodes.
 3. **Soundness**: relevance only reorders or activates and the ProofChecker still checks every refutation, so proofs cannot become wrong. The real risk is a false CounterSatisfiable from a saturated partial axiom set under activation (use 3). Test: the 469 CSA/SAT traps at 10 s must stay at 0 wrong, plus a unit test that a problem whose proof needs an inactive axiom ends GaveUp, not CSA.
 4. **Throughput check**: given clauses per second with the flag on vs off on ITP124^1, AGT029^1 and NUM642^4; the in-loop cost target is below 2% of run time.
@@ -176,6 +187,17 @@ Reading:
 - Every learned or symbol-based ranker beats SInE replay clearly (k = 32: 11-12 vs 7 of 20). B0 with names ties MePo and the PremiseModel and is a little better at small k (k = 16: 9-11 vs 8-9); at k = 55 it is behind (9-10 vs 11-12). With 37 held-out problems none of these differences between the learned rankers is significant.
 - Anonymous-only B0 is clearly worse than with names. With 346 training problems the structural channel alone does not learn enough; this is the data-starved regime where pre-training should help (section 3).
 - The state query helps only with names, and only a little (k = 55: 12-14 vs 10-11 of 30). The state here is the mean of the used axioms' raw features and the proof order comes from E, not from Astraea's search, so this is a weak test of part B. The real test needs the trace extension.
+- Within core + m (the metric that matches the robustness curve), cells out of 20, 3 seeds:
+
+  | Ranker | core+8 | core+20 | core+32 |
+  |---|---|---|---|
+  | SInE replay | 4 | 7 | 7 |
+  | MePo replay | 8 | 9 | 12 |
+  | PremiseModel MLP | 7 | 8-9 | 12 |
+  | B0 anonymous | 7 | 8-9 | 9-10 |
+  | B0 anonymous + names | 9-10 | 11-12 | 11-12 |
+
+  B0 with names is ahead at core + 20 (11-12 vs 8-9 for the PremiseModel), level at core + 32; 20 problems, so not significant.
 - Conclusion for the prototype: the pipeline works end to end (extraction, training, report), B0 is a fair baseline, and it is not yet better than MePo or the PremiseModel. It does not justify an in-loop experiment by itself. The next offline steps are pre-training data (3.4) and the graph encoder, measured with this report.
 
 ## 6. Decisions for the user
