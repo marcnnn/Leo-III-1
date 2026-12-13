@@ -200,7 +200,74 @@ Reading:
   B0 with names is ahead at core + 20 (11-12 vs 8-9 for the PremiseModel), level at core + 32; 20 problems, so not significant.
 - Conclusion for the prototype: the pipeline works end to end (extraction, training, report), B0 is a fair baseline, and it is not yet better than MePo or the PremiseModel. It does not justify an in-loop experiment by itself. The next offline steps are pre-training data (3.4) and the graph encoder, measured with this report.
 
-## 6. Decisions for the user
+## 6. Bootstrap without an external oracle
+
+User direction 2026-12-13: the main validation is a MaLARea-style loop (Urban et al., IJCAR 2008) in which Astraea labels its own training data; no external prover's proofs enter training.
+
+### 6.1 Protocol
+
+- **Pools, fixed before round 0.** The training pool is FOF/TFF train-split problems (Theorem or Unsatisfiable, rating < 1, not in any eval manifest, base name not shared with an eval manifest or the test set), plus THF train problems later. The test set is large-theory problems E proves and Astraea misses, plus Dev ITP048^1 and ITP143^1. Test problems are never used in any round; E results only decide test membership. `scripts/astraea_bootstrap_split.py` builds both lists.
+- **Round 0.** Astraea with today's 1-core schedule, 20 s per problem. Labels are the candidate axioms the checked proof used, read from the TSTP sources of the derivation (`Reconstruct.core_names`), then minimised by one re-proof on the used set alone (a quarter of a slice's time); the smaller set wins.
+- **Round i.**
+  - Train R_i on all labels of rounds 0..i-1.
+  - Retry the unsolved pool problems with R_i slices: top 8, 16, 32, 64, and the top 64 united with every SInE-triggered candidate ("u64"), the budget split evenly.
+  - Proofs found in slices are minimised the same way.
+  - Stop when a round adds fewer than 2% of the still unsolved pool.
+- **Slices are not counter-models.** A slice that saturates is recorded as `slice_saturated`, never as CounterSatisfiable. Every proof passes the ProofChecker inside the prover.
+- **Arms on the test set**, 20 s, same slices: R_final, SInE, MePo, the full schedule. The per-round curve is R_i on the test set after each round (20 problems, minutes). The compute control spends the learner's total pool CPU without learning: SInE and MePo slices on the unsolved pool in every round. Oracle-core runs (E core plus m extras) are a ceiling diagnostic only, never a label.
+- **Soundness before any in-loop claim**: the 469 CSA/SAT traps at 10 s stay at 0 wrong. Restricting premises outside the prover cannot produce a wrong Theorem: a checked proof from a subset of the axioms is a proof from all of them.
+
+### 6.2 Scripts (allegro micro, 1 CPU, 2 GB, 1 h per task)
+
+Everything lives under `/data/scratch/marcni/relnn/boot` (home is over quota); the release is the opt12b build.
+- `scripts/astraea_bootstrap_prepare.exs`: per problem the candidates with sparse features and symbols, plus SInE and MePo rankings, one `.etf` file each.
+- `scripts/astraea_bootstrap_prove.exs`: `--source full|sine|mepo|model`, the slices, minimisation, one JSON line per problem with status, winning slice, time and used axioms.
+- `scripts/astraea_bootstrap_train.exs`: trains the bi-encoder (`Astraea.Relevance.BiEncoder`) on the union of used sets, reports core + m coverage on 10% of the labelled pool against SInE and MePo (`Astraea.Relevance.Baselines`), and writes the model ranking for the unsolved pool and the test set.
+- `scripts/bootstrap/relnn_job.sbatch`: array wrapper, `prepare LIST` or `prove LIST SOURCE TAG BUDGET [RANK]`.
+
+### 6.3 Pilot
+
+Pool: 300 problems (`benchmarks/manifests/relevance_bootstrap_pilot_pool.txt`), 250 of them sharing an include file with the test set, the rest random. Test: 20 problems (`relevance_bootstrap_pilot_test.txt`), 18 E-only problems with at least about 700 formulas from the e-gap FOF/TFF sample, plus ITP048^1 and ITP143^1.
+
+Round 0 (opt12b, 20 s, allegro micro, 2026-12-13), pool of 300:
+
+| Arm | Proved | Resource out | Slice saturated | Crashed (2 GB cap) | Median used set |
+|---|---|---|---|---|---|
+| Full schedule | 86 | 199 | - | 15 | 6 |
+| SInE slices 8/16/32/64/u64 | 76 | 190 | 19 | 15 | 7 |
+| MePo slices | 94 | 173 | 18 | 15 | 4 |
+
+Union 104 (7 only by the full schedule, 18 only by a slice). MePo's proofs come mostly from the 8-axiom slice (44 of 94). Test: 0 of 20 in every arm. 92 problems give labels: the smallest used set over all arms, at most 64 axioms. 26 full-schedule proofs of the CSR115 family cite about 1 000 axioms because one `cnf` step of the derivation lists all of them as parents; those sets are not labels.
+
+Round 1 on the 181 unsolved problems that did not crash:
+
+| Arm | Pool proved | Test proved | CPU |
+|---|---|---|---|
+| R1 slices, 20 s | 7 (CSR115 x5, SEU418+3, TOP027+3) | 1 (CSR113+23, 2 axioms, in the top 16) | 1.2 h |
+| Compute control: full schedule, 40 s | 4 (disjoint from R1's) | - | 2.2 h |
+
+The R1 check on 9 held-out labelled pool problems (core + 32: R1 1, SInE 1, MePo 6) is too small to read. The learner beat the control on new pool problems at about half its CPU, and made the first test proof of any arm; all numbers are small.
+
+Engineering findings:
+- The allegro login node kills any process after 600 CPU seconds, so training runs on `gpushort` (4 CPUs, 16 GB; the partition demands one GPU, which stays idle). R1 training: 13.5 min, 8.8 GB peak.
+- The release reads stdin; inside the job's per-problem loop it must read `/dev/null`.
+- One release process per problem, so a problem over the 2 GB cap loses only itself (15 of 300, all very large SEU/LAT theories).
+
+Measured cost per problem including process start: 18.5 s (full schedule, 20 s), 24 s (five model slices, 20 s), 44 s (full schedule, 40 s).
+
+Estimate for the full run (pool about 8 500 FOF/TFF plus 1 848 THF, so about 10 300 problems; about 45% left unsolved after round 0):
+- Round 0: full schedule 53 CPU h; SInE and MePo slice arms another 110 CPU h (they added 18 of 104 proofs in the pilot).
+- Each later round: model slices on about 4 600 unsolved problems 31 CPU h; compute control 56 CPU h; re-proving solved problems on smaller sets about 16 CPU h; training must be capped at a fixed number of steps (about 1 h on 4 CPUs, otherwise it grows linearly to about 12 h at 5 000 labelled problems).
+- Rounds: 4-6 until a round adds less than 2% of the unsolved pool.
+- Total: about 165 CPU h for round 0 plus about 105 CPU h per round, 600-800 CPU h with the compute control, about 400 without it. On micro with about 300 idle CPUs that is 2-3 hours of wall time per round.
+
+### 6.4 THF and the NUM^4 family (full run)
+
+E-gap thread, Entry 029 on `astraea-e-gap` (600 random THF train problems, armix, 1 core, 60 s): Astraea 508, E-HO 536, union 555; Astraea proves 455 within 10 s. Extrapolated about 1 560 of the 1 848 THF train problems have Astraea proofs, so THF round 0 at 20 s yields roughly as many labels as FOF/TFF.
+
+The largest E-only cluster is NUM...^4 (Landau's Grundlagen, about 120 definitions and 80-100 axioms): 14 of the 47 train E-only problems. Given E's core, Astraea's `sine_goal_med` slice proves them in about 21 s; no SInE window on the full problem does within 15 s. That is premise selection among about 200 formulas with many solved problems of the same family in the pool, the cleanest target for a learned ranker. For the full run, the E-only NUM^4 train problems become a second test group (fixed before round 0, never in the pool), and the other NUM^4 problems stay in the pool.
+
+## 7. Decisions for the user
 
 1. **Wait for the robustness verdict** before any in-loop work? Recommended: yes for uses 2-3; use 1 (static ranking) can be tried in parallel because it changes no loop code.
 2. **Trace extension** in `prover.ex` (ancestor input axioms and sparse features per given clause, behind `trace_given`, no search change). Needed for state-conditioned training on Astraea's own runs.

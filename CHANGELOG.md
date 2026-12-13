@@ -36,7 +36,8 @@ changed, the measured effect and the commit. Benchmark claims follow
   arrays), and the pilot lists in `benchmarks/manifests/relevance_bootstrap_pilot_*`
   (`4bbbcbc9`).
 - `scripts/bootstrap/relnn_train.sbatch`: trains a round's ranker on allegro
-  `gpushort` (CPU EXLA; the login node kills processes after 600 CPU seconds).
+  `gpushort` (CPU EXLA; the login node kills processes after 600 CPU seconds)
+  (`91fd2144`).
 
 ### Fixed
 - Bootstrap jobs: one release process per problem reading `/dev/null` (the release
@@ -45,9 +46,16 @@ changed, the measured effect and the commit. Benchmark claims follow
   `slice_saturated`, labels are the smallest used set per problem with at most 64
   axioms (a `cnf` step in the CSR115 proofs cites about 1 000 inputs).
 - `BiEncoder.score_fun/2`: fixed-shape chunks and one process per problem, so EXLA
-  compiles once and frees device buffers.
+  compiles once and frees device buffers (`91fd2144`).
 
 ### Documentation
+- `Notes/neural_relevance_design.md` section 6: bootstrap protocol without an external
+  oracle, pilot results and cost estimate. Pilot (300 pool, 20 test, 20 s): round 0
+  proves 104 of 300 (full 86, SInE slices 76, MePo slices 94), 0 test; R1 slices prove
+  7 more pool problems and 1 test problem (CSR113+23), the compute control (full
+  schedule, 40 s) 4 pool problems at about twice the CPU. Full run estimate 600-800
+  CPU h over 4-6 rounds. Section 6.4: THF yield and the NUM^4 family as a second test
+  group.
 - `Notes/neural_relevance_design.md`: encoder, state query, training targets, in-loop
   uses and their correctness conditions, pre-training assessment with sources and
   licences, evaluation plan, open decisions (`6e95d6fa`). Section 3.5 on JEPA
