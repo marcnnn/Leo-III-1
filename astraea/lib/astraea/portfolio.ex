@@ -162,7 +162,7 @@ defmodule Astraea.Portfolio do
       {:goal_flex_all, Keyword.put(goal_opts, :flex_resolution, :all)},
       {:wide_sine_weight, Keyword.merge(inline_opts, sine_limit: 120, inline_bridges: false)},
       {:goal_age_heavy, Keyword.put(goal_opts, :pick_ratio, score: 1, age: 1)},
-      {:complete_saturation, [sine_limit: nil]},
+      {:complete_saturation, [sine_limit: nil, lazy_resolvents: false]},
       {:broad_avatar_last, Keyword.put(broad_opts, :avatar_branch, :last)},
       {:tight_avatar_random, Keyword.put(tight_opts, :avatar_branch, {:random, 1})}
     ]

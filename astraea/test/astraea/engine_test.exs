@@ -608,4 +608,50 @@ defmodule Astraea.EngineTest do
     {_arena, expected} = Arena.mk_app(arena, holds, q)
     assert norm == expected
   end
+
+  test "lazy resolvents and deferred enqueue subsumption produce LCF-verified proofs and preserve saturation completeness" do
+    # 4-literal clauses exercising lazy_min_lits: 2 and 4 plus immediate eq_resolution
+    thm_src = """
+    thf(a_t, type, a: $i). thf(b_t, type, b: $i). thf(c_t, type, c: $i).
+    thf(p_t, type, p: $i > $o). thf(q_t, type, q: $i > $o). thf(r_t, type, r: $i > $o). thf(s_t, type, s: $i > $o).
+    thf(ax1, axiom, (p @ a) | (q @ a) | (r @ a) | (s @ a)).
+    thf(ax2, axiom, ~(p @ a) | (q @ a) | (r @ a) | (a = b)).
+    thf(ax3, axiom, ~(q @ a) | (r @ a) | (b = c)).
+    thf(ax4, axiom, ~(r @ a) | (s @ a)).
+    thf(ax5, axiom, ~(s @ a)).
+    thf(ax6, axiom, (a != b) | ~(q @ b) | (r @ b)).
+    thf(ax7, axiom, (b != c)).
+    thf(ax8, axiom, (a != b)).
+    thf(c, conjecture, $false).
+    """
+
+    for opts <- [
+          [lazy_resolvents: true, lazy_min_lits: 2, enqueue_subsumption: false],
+          [lazy_resolvents: true, lazy_min_lits: 4, enqueue_subsumption: false],
+          [lazy_resolvents: true, lazy_min_lits: 2, unify_cutoff_throttle: 1]
+        ] do
+      assert {:proved, steps, stats} = Prover.prove_string(thm_src, [timeout_ms: 3_000] ++ opts)
+      assert :ok == ProofChecker.verify_refutation(stats.arena, steps)
+    end
+
+    # Satisfiable problem must still saturate with complete: true under lazy_resolvents + deferred subsumption
+    sat_src = """
+    thf(a_t, type, a: $i). thf(b_t, type, b: $i).
+    thf(p_t, type, p: $i > $o). thf(q_t, type, q: $i > $o). thf(r_t, type, r: $i > $o).
+    thf(ax1, axiom, (p @ a) | (q @ a) | (r @ a)).
+    thf(ax2, axiom, ~(p @ a) | (q @ b) | (r @ b)).
+    thf(c, conjecture, (p @ b) & (q @ a)).
+    """
+
+    assert {:saturated, stats} =
+             Prover.prove_string(sat_src,
+               timeout_ms: 3_000,
+               sine_limit: nil,
+               lazy_resolvents: true,
+               lazy_min_lits: 2,
+               enqueue_subsumption: false
+             )
+
+    assert stats.complete == true
+  end
 end

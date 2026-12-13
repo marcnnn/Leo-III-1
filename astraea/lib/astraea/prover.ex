@@ -175,6 +175,12 @@ defmodule Astraea.Prover do
             fluid_sup?: false,
             fluid_max: 8,
             unify_bounds: [max_depth: 2, max_unifiers: 2, max_steps: 24],
+            throttled_unify_bounds: [max_depth: 1, max_unifiers: 1, max_steps: 8],
+            unify_cutoff_throttle: 96,
+            iter_cutoffs: 0,
+            lazy_resolvents?: true,
+            lazy_min_lits: 5,
+            enqueue_subsumption?: false,
             subsumption_method: :matching,
             no_ord_check: [],
             lemma_bus?: false,
@@ -582,6 +588,16 @@ defmodule Astraea.Prover do
         max_unifiers: Keyword.get(opts, :unifier_count, 2),
         max_steps: Keyword.get(opts, :unify_steps, 24)
       ],
+      throttled_unify_bounds: [
+        max_depth: min(Keyword.get(opts, :unify_depth, 2), 1),
+        max_unifiers: min(Keyword.get(opts, :unifier_count, 2), 1),
+        max_steps: min(Keyword.get(opts, :unify_steps, 24), 8)
+      ],
+      unify_cutoff_throttle: Keyword.get(opts, :unify_cutoff_throttle, 96),
+      iter_cutoffs: 0,
+      lazy_resolvents?: Keyword.get(opts, :lazy_resolvents, true),
+      lazy_min_lits: Keyword.get(opts, :lazy_min_lits, 5),
+      enqueue_subsumption?: Keyword.get(opts, :enqueue_subsumption, false),
       subsumption_method: Keyword.get(opts, :subsumption, :matching),
       no_ord_check: Keyword.get(opts, :no_ord_check, []),
       lemma_bus?: Keyword.get(opts, :lemma_bus, false),
@@ -949,6 +965,178 @@ defmodule Astraea.Prover do
     prev_slot = state.passive.slot
     prev_taken = state.passive.taken
     {given, passive, guided} = select_given(state)
+
+    case given do
+      %{lazy: recipe} ->
+        materialize_and_step(%{state | passive: passive, iter_cutoffs: 0}, recipe, prev_slot, prev_taken, guided)
+
+      _ ->
+        process_given(%{state | iter_cutoffs: 0}, given, passive, prev_slot, prev_taken, guided)
+    end
+  end
+
+  defp materialize_and_step(state, recipe, prev_slot, prev_taken, guided) do
+    mat_res =
+      case recipe do
+        {:resolve, pos_c, pos_atom, neg_c, neg_atom, subst} ->
+          do_resolve_with(state, pos_c, pos_atom, neg_c, neg_atom, subst)
+
+        {:paramod, eq_clause, target_disjoint, cand, subst} ->
+          do_paramod_with(state, eq_clause, target_disjoint, cand, subst)
+      end
+
+    case mat_res do
+      {:proved, st, empty_id} ->
+        finish(st, finalize_proof(st, empty_id))
+
+      {:cont, st, []} ->
+        restore_and_continue(st, prev_slot, prev_taken, guided)
+
+      {:cont, st, [item | extra]} ->
+        case enqueue_extra_materialized(st, extra) do
+          {:proved, st1, empty_id} ->
+            finish(st1, finalize_proof(st1, empty_id))
+
+          {:cont, st1} ->
+            case clausify_item(st1, item, []) do
+              {:proved, st2, empty_id} ->
+                finish(st2, finalize_proof(st2, empty_id))
+
+              {:cont, st2, []} ->
+                restore_and_continue(st2, prev_slot, prev_taken, guided)
+
+              {:cont, st2, [single]} ->
+                accept_materialized(st2, single, prev_slot, prev_taken, guided)
+
+              {:cont, st2, many} ->
+                st3 = enqueue_passive(st2, many)
+
+                if st3.refuted do
+                  finish(st3, finalize_proof(st3, st3.refuted))
+                else
+                  restore_and_continue(st3, prev_slot, prev_taken, guided)
+                end
+            end
+        end
+    end
+  end
+
+  defp enqueue_extra_materialized(st, []), do: {:cont, st}
+
+  defp enqueue_extra_materialized(st, extra) do
+    case clausify_items(st, extra) do
+      {:proved, st1, empty_id} ->
+        {:proved, st1, empty_id}
+
+      {:cont, st1, clausified} ->
+        st2 = enqueue_passive(st1, clausified)
+
+        if st2.refuted do
+          {:proved, st2, st2.refuted}
+        else
+          {:cont, st2}
+        end
+    end
+  end
+
+  defp accept_materialized(st, item, prev_slot, prev_taken, guided) do
+    cond do
+      MapSet.size(item.lits) == 0 ->
+        case handle_empty_clause(st, item) do
+          {:proved, st2, empty_id} -> finish(st2, finalize_proof(st2, empty_id))
+          {:cont, st2, _} -> restore_and_continue(st2, prev_slot, prev_taken, guided)
+        end
+
+      tautology_clause?(st.arena, item.lits) ->
+        restore_and_continue(st, prev_slot, prev_taken, guided)
+
+      true ->
+        raw_sig_key = clause_sig_key(st.arena, item)
+
+        if MapSet.member?(st.seen_clauses, raw_sig_key) do
+          restore_and_continue(st, prev_slot, prev_taken, guided)
+        else
+          raw_id = item.id
+          {st, item} = arith_simplify(st, item)
+          {st, item} = eval_simplify(st, item)
+
+          case simplify_forward(st, item) do
+            {:proved, st2, empty_id} ->
+              finish(st2, finalize_proof(st2, empty_id))
+
+            {:dropped, st2} ->
+              restore_and_continue(st2, prev_slot, prev_taken, guided)
+
+            {:ok, st2, item} ->
+              num_lits = MapSet.size(item.lits)
+
+              cond do
+                num_lits == 0 ->
+                  case handle_empty_clause(st2, item) do
+                    {:proved, st3, empty_id} -> finish(st3, finalize_proof(st3, empty_id))
+                    {:cont, st3, _} -> restore_and_continue(st3, prev_slot, prev_taken, guided)
+                  end
+
+                exceeds?(num_lits, st2.max_clause_lits) or
+                    (exceeds?(item.weight, st2.max_clause_weight) and num_lits > 2) ->
+                  restore_and_continue(
+                    %{st2 | discarded_clauses: st2.discarded_clauses + 1},
+                    prev_slot,
+                    prev_taken,
+                    guided
+                  )
+
+                item.id != raw_id and tautology_clause?(st2.arena, item.lits) ->
+                  restore_and_continue(st2, prev_slot, prev_taken, guided)
+
+                true ->
+                  sig_key = if item.id == raw_id, do: raw_sig_key, else: clause_sig_key(st2.arena, item)
+
+                  if item.id != raw_id and MapSet.member?(st2.seen_clauses, sig_key) do
+                    restore_and_continue(st2, prev_slot, prev_taken, guided)
+                  else
+                    st2 = %{st2 | seen_clauses: MapSet.put(st2.seen_clauses, sig_key)}
+
+                    if st2.avatar do
+                      {st3, split_items} = maybe_avatar_split(st2, item)
+
+                      cond do
+                        st3.refuted ->
+                          finish(st3, finalize_proof(st3, st3.refuted))
+
+                        split_items == [item] ->
+                          process_given(st3, item, st3.passive, prev_slot, prev_taken, guided)
+
+                        true ->
+                          st4 = enqueue_passive(st3, split_items)
+
+                          if st4.refuted do
+                            finish(st4, finalize_proof(st4, st4.refuted))
+                          else
+                            restore_and_continue(st4, prev_slot, prev_taken, guided)
+                          end
+                      end
+                    else
+                      process_given(st2, item, st2.passive, prev_slot, prev_taken, guided)
+                    end
+                  end
+              end
+          end
+        end
+    end
+  end
+
+  defp restore_and_continue(st, prev_slot, prev_taken, guided) do
+    passive =
+      if guided == nil,
+        do: %{st.passive | slot: prev_slot, taken: prev_taken},
+        else: st.passive
+
+    saturation_loop(%{st | passive: passive})
+  end
+
+  defp process_given(%__MODULE__{} = state, given, passive, prev_slot, prev_taken, guided) do
+    given = ensure_sfv(state, given)
 
     if guided == nil and forward_subsumed?(state, given) do
       passive = %{passive | slot: prev_slot, taken: prev_taken}
@@ -1645,6 +1833,21 @@ defmodule Astraea.Prover do
   defp enqueue_passive(%__MODULE__{} = state, []), do: state
 
   defp enqueue_passive(%__MODULE__{} = state, items) do
+    {lazy_items, eager_items} = Enum.split_with(items, &is_map_key(&1, :lazy))
+
+    state =
+      Enum.reduce(lazy_items, state, fn item, st ->
+        %{st | passive: PassiveQueue.insert(st.passive, item)}
+      end)
+
+    if eager_items == [] do
+      state
+    else
+      do_enqueue_passive(state, eager_items)
+    end
+  end
+
+  defp do_enqueue_passive(%__MODULE__{} = state, items) do
     {state, items} =
       if state.avatar do
         {st, rev_items} =
@@ -1746,27 +1949,35 @@ defmodule Astraea.Prover do
         state
 
       _ ->
-        fresh =
-          fresh
-          |> Enum.reverse()
-          |> Enum.map(&ensure_sfv(state, &1))
+        fresh = Enum.reverse(fresh)
 
-        subsumers =
-          FVIndex.subsumers_batch(
-            state.active_index,
-            Enum.map(fresh, &Subsumption.subsumption_fv/1)
-          )
+        if state.enqueue_subsumption? do
+          fresh = Enum.map(fresh, &ensure_sfv(state, &1))
 
-        Enum.zip_reduce(fresh, subsumers, state, fn item, candidate_ids, st ->
-          if subsumed_by_any?(st, candidate_ids, item) do
-            %{st | forward_subsumed: st.forward_subsumed + 1}
-          else
+          subsumers =
+            FVIndex.subsumers_batch(
+              state.active_index,
+              Enum.map(fresh, &Subsumption.subsumption_fv/1)
+            )
+
+          Enum.zip_reduce(fresh, subsumers, state, fn item, candidate_ids, st ->
+            if subsumed_by_any?(st, candidate_ids, item) do
+              %{st | forward_subsumed: st.forward_subsumed + 1}
+            else
+              %{
+                st
+                | passive: PassiveQueue.insert(st.passive, put_clause_features(st, item))
+              }
+            end
+          end)
+        else
+          Enum.reduce(fresh, state, fn item, st ->
             %{
               st
               | passive: PassiveQueue.insert(st.passive, put_clause_features(st, item))
             }
-          end
-        end)
+          end)
+        end
     end
   end
 
@@ -2487,7 +2698,11 @@ defmodule Astraea.Prover do
     do: Keyword.get(state.opts, key, default)
 
   defp cutoff(%__MODULE__{} = state, n \\ 1),
-    do: %{state | unification_cutoffs: state.unification_cutoffs + n}
+    do: %{
+      state
+      | unification_cutoffs: state.unification_cutoffs + n,
+        iter_cutoffs: state.iter_cutoffs + n
+    }
 
   # Threads `fun` over `enum`, collecting derived items until one call proves `$false`.
   # Past the deadline it stops early: a single given clause can have thousands of
@@ -2510,18 +2725,27 @@ defmodule Astraea.Prover do
 
   defp past_deadline?(_state), do: false
 
+  @compile {:inline, effective_unify_bounds: 1}
+  defp effective_unify_bounds(%__MODULE__{} = state) do
+    if state.iter_cutoffs >= state.unify_cutoff_throttle do
+      state.throttled_unify_bounds
+    else
+      state.unify_bounds
+    end
+  end
+
   # Pre-unifiers of `pairs` (`Calculus.Unify`), bounded by the strategy options.
   defp unifiers(%__MODULE__{} = state, pairs), do: unifiers(state, pairs, [])
 
   defp unifiers(%__MODULE__{} = state, pairs, []) do
     {arena, next_fvar, substs, cut} =
-      Unify.unifiers(state.arena, pairs, state.next_fvar_id, state.unify_bounds)
+      Unify.unifiers(state.arena, pairs, state.next_fvar_id, effective_unify_bounds(state))
 
     {cutoff(%{state | arena: arena, next_fvar_id: next_fvar}, cut), substs}
   end
 
   defp unifiers(%__MODULE__{} = state, pairs, opts) do
-    bounds = Keyword.merge(state.unify_bounds, opts)
+    bounds = Keyword.merge(effective_unify_bounds(state), opts)
 
     {arena, next_fvar, substs, cut} =
       Unify.unifiers(state.arena, pairs, state.next_fvar_id, bounds)
@@ -2530,7 +2754,7 @@ defmodule Astraea.Prover do
   end
 
   defp unifiers_with_constraints(%__MODULE__{} = state, pairs, opts) do
-    bounds = Keyword.merge(state.unify_bounds, opts)
+    bounds = Keyword.merge(effective_unify_bounds(state), opts)
 
     {arena, next_fvar, substs, constraints, cut} =
       Unify.unifiers_with_constraints(state.arena, pairs, state.next_fvar_id, bounds)
@@ -2637,6 +2861,8 @@ defmodule Astraea.Prover do
   defp clausify_items(%__MODULE__{} = state, items) do
     each_inference(state, items, &clausify_item(&1, &2, []))
   end
+
+  defp clausify_item(%__MODULE__{} = state, %{lazy: _} = item, _opts), do: {:cont, state, [item]}
 
   defp clausify_item(%__MODULE__{} = state, item, opts) do
     if Cnf.atomic?(state.arena, item.lits, opts) do
@@ -3085,6 +3311,37 @@ defmodule Astraea.Prover do
   end
 
   defp resolve_with(%__MODULE__{} = st, pos_c, pos_atom, neg_c, neg_atom, subst) do
+    est_lits = MapSet.size(pos_c.lits) + MapSet.size(neg_c.lits) - 2
+
+    if st.lazy_resolvents? and not st.avatar and not st.clause_features and st.guided == nil and
+         st.passive.scorer == nil and est_lits >= st.lazy_min_lits and
+         MapSet.size(pos_c.guards) == 0 and MapSet.size(neg_c.guards) == 0 do
+      arena = st.arena
+      w_pa = elem(Arena.term_weight_and_vars(arena, pos_atom), 0)
+      w_na = elem(Arena.term_weight_and_vars(arena, neg_atom), 0)
+      subst_w = subst_extra_weight(arena, subst)
+      est_w = max(pos_c.weight + neg_c.weight - w_pa - w_na + subst_w, est_lits)
+      est_fvars = max(MapSet.size(pos_c.fvar_ids) + MapSet.size(neg_c.fvar_ids) - map_size(subst), 0)
+      depth = max(pos_c.depth, neg_c.depth) + 1
+      {st, lazy_item} =
+        make_lazy_item(
+          st,
+          {:resolve, pos_c, pos_atom, neg_c, neg_atom, subst},
+          pos_c,
+          neg_c,
+          est_lits,
+          est_w,
+          est_fvars,
+          depth
+        )
+
+      {:cont, st, [lazy_item]}
+    else
+      do_resolve_with(st, pos_c, pos_atom, neg_c, neg_atom, subst)
+    end
+  end
+
+  defp do_resolve_with(%__MODULE__{} = st, pos_c, pos_atom, neg_c, neg_atom, subst) do
     pos_rel = relevant_subst(pos_c.fvar_ids, subst)
     neg_rel = relevant_subst(neg_c.fvar_ids, subst)
 
@@ -3389,6 +3646,46 @@ defmodule Astraea.Prover do
   end
 
   defp paramod_with(%__MODULE__{} = st, eq_clause, target_disjoint, cand, subst) do
+    est_lits = MapSet.size(eq_clause.lits) + MapSet.size(target_disjoint.lits) - 1
+
+    if st.lazy_resolvents? and not st.avatar and not st.clause_features and st.guided == nil and
+         st.passive.scorer == nil and est_lits >= st.lazy_min_lits and
+         MapSet.size(eq_clause.guards) == 0 and MapSet.size(target_disjoint.guards) == 0 do
+      {eq_id, from_term, to_term, _pol, _target_atom, _subterm_id} = cand
+      arena = st.arena
+      w_eq = elem(Arena.term_weight_and_vars(arena, eq_id), 0)
+      w_from = elem(Arena.term_weight_and_vars(arena, from_term), 0)
+      w_to = elem(Arena.term_weight_and_vars(arena, to_term), 0)
+      subst_w = subst_extra_weight(arena, subst)
+      est_w = max(eq_clause.weight + target_disjoint.weight - w_eq + (w_to - w_from) + subst_w, est_lits)
+
+      est_fvars =
+        max(
+          MapSet.size(eq_clause.fvar_ids) + MapSet.size(target_disjoint.fvar_ids) - map_size(subst),
+          0
+        )
+
+      depth = max(eq_clause.depth, target_disjoint.depth) + 1
+
+      {st, lazy_item} =
+        make_lazy_item(
+          st,
+          {:paramod, eq_clause, target_disjoint, cand, subst},
+          eq_clause,
+          target_disjoint,
+          est_lits,
+          est_w,
+          est_fvars,
+          depth
+        )
+
+      {:cont, st, [lazy_item]}
+    else
+      do_paramod_with(st, eq_clause, target_disjoint, cand, subst)
+    end
+  end
+
+  defp do_paramod_with(%__MODULE__{} = st, eq_clause, target_disjoint, cand, subst) do
     {eq_id, from_term, to_term, pol, target_atom, _subterm_id} = cand
     eq_rel = relevant_subst(eq_clause.fvar_ids, subst)
 
@@ -5377,6 +5674,53 @@ defmodule Astraea.Prover do
   defp sos_partner?(%__MODULE__{} = state, given, other),
     do: MapSet.member?(state.sos_ids, given.id) or MapSet.member?(state.sos_ids, other.id)
 
+  defp subst_extra_weight(_arena, subst) when map_size(subst) == 0, do: 0
+
+  defp subst_extra_weight(arena, subst) do
+    subst_extra_weight_iter(:maps.next(:maps.iterator(subst)), arena, 0)
+  end
+
+  defp subst_extra_weight_iter(:none, _arena, acc), do: acc
+
+  defp subst_extra_weight_iter({_v, rep, iter}, arena, acc) do
+    w = elem(Arena.term_weight_and_vars(arena, rep), 0)
+    subst_extra_weight_iter(:maps.next(iter), arena, acc + max(w - 1, 0))
+  end
+
+  defp make_lazy_item(st, recipe, p1, p2, num_lits, weight, num_fvars, depth) do
+    id = st.next_step_id
+    goal? = Map.get(p1, :goal, false) or Map.get(p2, :goal, false)
+    level = max(Map.get(p1, :level, 0), Map.get(p2, :level, 0))
+
+    score =
+      case st.scoring_mode do
+        :weight_first ->
+          num_lits * 10 + weight * 2 + depth * 2
+
+        :breadth_first ->
+          depth * 20 + num_lits * 12 + weight
+
+        :unit_focused ->
+          num_lits * 25 + weight + num_fvars * 8 + depth * 2
+
+        _ ->
+          num_lits * 15 + weight + num_fvars * 6 + depth * 3
+      end
+
+    item = %{
+      id: id,
+      lazy: recipe,
+      guards: MapSet.new(),
+      weight: weight,
+      depth: depth,
+      score: score,
+      goal: goal?,
+      level: level
+    }
+
+    {%{st | next_step_id: id + 1}, item}
+  end
+
   defp clause_item(%__MODULE__{} = state, id, %MapSet{map: lits_map} = lits, depth, guards \\ MapSet.new()) do
     arena = state.arena
     num_lits = map_size(lits_map)
@@ -6078,7 +6422,10 @@ defmodule Astraea.Prover do
 
   defp coop_snapshot(%__MODULE__{} = state) do
     passive_budget = max(state.coop_max_clauses - length(state.active), 0)
-    best_passive = PassiveQueue.take_best(state.passive, passive_budget)
+    best_passive =
+      state.passive
+      |> PassiveQueue.take_best(passive_budget)
+      |> Enum.reject(&is_map_key(&1, :lazy))
 
     input = if state.coop_formulas != [], do: state.coop_formulas, else: state.coop_input
 

@@ -226,7 +226,7 @@ defmodule Astraea.Schedule do
 
     # The only strategy that can find models: without SInE and clause limits, a
     # saturation with `stats.complete` proves CounterSatisfiable/Satisfiable.
-    saturate = %{name: :complete_saturation, share: 1, opts: [sine_limit: nil]}
+    saturate = %{name: :complete_saturation, share: 1, opts: [sine_limit: nil, lazy_resolvents: false]}
 
     # FluidSup and stated-induction instances (Pillars 3 and 4).
     extensions =
