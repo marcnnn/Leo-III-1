@@ -1,8 +1,8 @@
-# Astraea Performance Optimization Log & Next Steps (`opt1`–`opt8` → `opt9+`)
+# Astraea Performance Optimization Log & Next Steps (`opt1`–`opt12`)
 
 **Branch:** `astraea`  
 **Last updated:** 2026-12-13  
-**Related log:** `Notes/thesis_work_log.md` (Entries 024–025), `Notes/lambda_superposition_plan.md`
+**Related log:** `Notes/thesis_work_log.md` (Entries 024–027), `Notes/lambda_superposition_plan.md`
 
 ---
 
@@ -27,7 +27,11 @@
 | `astraea_opt5` | 174 | 149 (100%) | 25 | 0 | +13 / −0 ($p = 0.000244$) | 241.9 s (2.34×) | 98.7 s (4.28×) |
 | `astraea_opt6` (`51dddd5`) | 176 | 150 (100%) | 26 | 0 | +15 / −0 ($p = 6.10 \times 10^{-5}$) | 215.4 s (2.63×) | 73.7 s (5.73×) |
 | `astraea_opt7` (`bcb3f77e`) | 178 | 152 (100%) | 26 | 0 | +17 / −0 ($p = 1.53 \times 10^{-5}$) | 193.3 s (2.93×) | 60.6 s (6.96×) |
-| **`astraea_opt8`** (`6109e3b3`) | **179** | **153 (100%)** | **26** | **0** | **+18 / −0 ($p = 7.63 \times 10^{-6}$)** | **188.0 s (3.01×)** | **58.1 s (7.26×)** |
+| `astraea_opt8` (`6109e3b3`) | 179 | 153 (100%) | 26 | 0 | +18 / −0 ($p = 7.63 \times 10^{-6}$) | 188.0 s (3.01×) | 58.1 s (7.26×) |
+| `astraea_opt9` (`31e81490`) | 183 | 157 (100%) | 26 | 0 | +22 / −0 ($p = 4.77 \times 10^{-7}$) | — | — |
+| `astraea_opt10` (`c42517dc`) | 189 | 163 (100%) | 26 | 0 | +28 / −0 ($p = 7.45 \times 10^{-9}$) | — | — |
+| `astraea_opt11` (`563b7544`) | 199 | 173 (100%) | 26 | 0 | +38 / −0 ($p = 7.28 \times 10^{-12}$) | — | — |
+| **`astraea_opt12`** (`f53221cb`) | **204** | **178 (100%)** | **26** | **0** | **+43 / −0 ($p = 2.27 \times 10^{-13}$)** | — | — |
 
 - **`opt8` strict dominance vs `astraea_lsup_cr` (+18 / −0, $p = 7.63 \times 10^{-6}$):**
   `AGT029^1`, `CSR131^2`, `CSR133^1`, `ITP104^1`, `NUM417^1`, `NUM637^1`, `PHI004^4`, `SEU713^1`, `SEU761^1`, `SEU796^1`, `SEV381^5`, `SWV431^2`, `SWV436^3`, `SYN052^7`, `SYO068^4.020`, `SYO467^3`, `SYO473^4`, `SYO515^1`.
@@ -100,13 +104,13 @@
   export CARGO_HOME="/tmp/marcni-build/cargo"
   MIX_ENV=prod mix release --overwrite
   ```
-- **Installed releases in `~/bench/tools/`:** `astraea_lsup`, `astraea_lsup_cr` (baseline wrapper passing `--constraint-resolution`), `astraea_opt`..`astraea_opt11`.
+- **Installed releases in `~/bench/tools/`:** `astraea_lsup`, `astraea_lsup_cr`, `astraea_opt3`, `astraea_opt10`, `astraea_opt11`, `astraea_opt12` (older intermediate `opt`..`opt9` pruned to stay within NFS quota).
 - **Proven SLURM `flame_bench` parameters (24 pinned physical cores, zero resource pending):**
   - `--partition small --constraint E5-2660v3 --nodes 3 --slots 8 --mem-per-slot 2G`
-  - 60 s Dev: `--timeout 60 --grace 10 --repeats 1 --walltime 01:00:00 --no-outputs` (see `~/bench/results/opt11b_ab_60s/meta.json` for exact invocation).
-  - 10 s CSA/SAT: `--timeout 10 --walltime 00:30:00 --no-outputs` (see `~/bench/results/opt11b_csa_10s/meta.json`).
-  - 60 s CASC-J13 (400 problems): `~/bench/results/opt11_casc_60s`.
-- **Existing results in `~/bench/results/`:** `opt_ab_10s`, `opt2_ab_10s`, `opt3_ab_10s`, `opt3_ab_60s`, `opt3_csa_10s`, `opt3_ablation_10s`, `opt4_ab_60s`, `opt4_csa_10s`, `opt5_ab_60s`, `opt5_csa_10s`, `opt6_ab_60s`, `opt6_csa_10s`, `opt7b_ab_60s`, `opt7b_csa_10s`, `opt8_ab_60s`, `opt8_csa_10s`, `opt8b_ab_60s`, `opt8b_csa_10s`, `opt9_ab_60s`, `opt9_csa_10s`, `opt10_ab_60s`, `opt10_csa_10s`, `opt11_ab_60s`, `opt11b_ab_60s`, `opt11b_csa_10s`, `opt11_casc_60s`.
+  - 60 s Dev: `--timeout 60 --grace 10 --repeats 1 --walltime 01:00:00 --no-outputs` (see `~/bench/results/opt12b_ab_60s/meta.json` for exact invocation).
+  - 10 s CSA/SAT: `--timeout 10 --walltime 00:30:00 --no-outputs` (see `~/bench/results/opt12b_csa_10s/meta.json`).
+  - 60 s CASC-J13 (400 problems): `~/bench/results/opt12b_casc_60s`.
+- **Existing results in `~/bench/results/`:** `opt_ab_10s`..`opt11b_ab_60s`, `opt11_casc_60s`, `opt12_ab_60s`, `opt12b_ab_60s`, `opt12b_csa_10s`, `opt12b_casc_60s`.
 
 ---
 
@@ -149,12 +153,20 @@
 - **Goal-directed large-theory SInE/AVATAR schedules (`schedule.ex`):** added `:sine_goal_med` (`sine: "1.5;60;3", max_unfolded_size: 60, avatar: true, pick_ratio: [goal: 4, score: 2, age: 1]`) and `:sine_goal_av` (`sine: "2.0;200;4", unfold: :formulas, avatar: true, literal_selection: :neg_max, renaming: true, pick_ratio: [goal: 4, score: 2, age: 1]`), plus upgraded short-timeout and multi-core (`cores >= 2`) strategy ordering.
 - **Bounded `Tstp.origins/3` (`tstp.ex`):** filters candidate clauses by leaf literal count and atom tree size with early stop and 2 s budget, cutting `NUM668^4` TSTP rendering from >68 s (`exit=124`) to **79 ms** (860× faster).
 
-### Standing After `opt11` (1 Core 60 s Stock, 100% LCF-Verified, 0 Wrong)
-- **`tptp_thf0_dev` (300 problems):** **199 / 300** (**173 / 240 THM [173/173 LCF]** + **26 / 60 CSA/SAT**, **0 wrong**, **0 errors**): **+10 / −0** vs `opt10` ($p = 0.00195$), **+20 / −0** vs `opt8` ($p = 1.91 \times 10^{-6}$), **+26 / −0** vs `opt3` ($p = 2.98 \times 10^{-8}$), **+38 / −0** vs baseline `astraea_lsup_cr` ($p = 7.28 \times 10^{-12}$). Beats E-HO 3.5.1 1c on both THM (173 vs 172) and total (199 vs 172), ties Vampire 5.1.0 1c on THM (173 vs 173) while beating it on total (199 vs 173), and beats both Vampire 4c (183) and E-HO 4c (182) on total problems solved.
-- **`tptp_thf_csa_sat` (469 traps, 10 s):** **0 / 469 wrong**, **0 errors**.
-- **`casc_j13_manifest` (400 problems, 60 s 1c stock):** **217 / 400** (**217/217 LCF-verified**, **0 wrong**, 1 missing file `SEV085^5` in TPTP v9.3.1) — up from **147 / 400** (`astraea_v2` stock, **+70** = +47.6%), **117 / 400** (Leo-III 1.8.1 stock, **+100**), and **160 / 400** (Leo-III 1.8.0 CASC-J13 multi-core, **+57**).
+### Completed in `opt12` (`58af4ad3`, `f53221cb` → **204 / 300 Dev**, **244 / 400 CASC-J13**)
+- **Hypothesis & assumption SInE/RelevanceFilter seeding (`sine.ex`, `relevance_filter.ex`, `clausifier.ex`):** added `"hypothesis"` and `"assumption"` to `@seed_roles` so TPTP hypothesis axioms (e.g. `ITP143^1`) are never dropped; peeled conjecture chains `> 8` receive role `"peeled_hypothesis"` so SInE still filters 200-lemma Megalodon implication chains while `bridge_def_map` preprocessing is preserved (`SEU705^1`).
+- **Pointwise `unfold: :none` & `unfold: :formulas` + `:max_unfolded_size` (`clausifier.ex`, `tstp.ex`, `portfolio.ex`):** `unfold: :none` converts `c = ^[X]: b` to pointwise `![X]: c @ X = b` (`lambda_to_forall`) without destructive inlining (`SEU704^1`, `ITP048^1`); `unfold: :formulas` combined with `max_unfolded_size: 12` always expands `$o` lemma definitions plus tiny alias combinators (`breln1`) while keeping heavy combinators opaque (`SEU768^1`). Fixed missing `:max_unfolded_size` in `Portfolio.clausify_key/1`.
+- **Dual-polarity shared quantified subformula renaming (`rename_shared: true`, `clausifier.ex`):** 3-pass acyclic renaming replaces repeated quantified subformulas with content-addressed `sub_<hash>` predicates and bidirectional defining axioms (`SEV212^5` in 2.10 s, `SYO067^4.002` in 1.12 s).
+- **Content-addressed lambda lifting (`lift_lambdas: true`, `clausifier.ex`):** lifts nested lambdas to `lam_<hash>` + pointwise defining clauses (2×–7.9× throughput boost on lambda-heavy `NUM`/`SEU`/`ITP` problems).
+- **Variable-isolated reverse unit simplification, opt-in 2-literal UR-resolution, & partial-application rigid-flex matching (`prover.ex`):** eliminates variable-isolated literals via matching opposite-polarity units and extends `flex_ok?/3` to rigid partial applications.
+- **Non-AVATAR SInE & HO schedules (`schedule.ex`):** added `:sine_no_unfold`, `:sine_form_ll`, `:sine_wide_no_unfold`, `:nosine_no_unfold` (for `axiom_count > 1000`), `:rename_shared_neg`, and `:unord_ren_ho` (`SEV011^5` in 4.00 s).
 
-### Next Opportunities (`opt12+`)
-1. **Higher-order predicate instantiation (`SEV` / `AGT` / `GEG` / `LCL`):** instantiate applied predicate variables `X : T1 > ... > $o` with existing signature predicates and partial applications (`R @ c`, Sahlqvist correspondence) with immediate simplification/resolution before `forward_subsumed` (`SEV011^5`, `SEV212^5`, `AGT027^2`, `GEG003^1`, `LCL717^1`).
-2. **Finite-type / Ramsey SAT encoding (`GRA` 0/22 on CASC-J13):** propositional / Boolean-domain reduction for small finite types like `$o > $o` and `($o > $o) > $o`.
-3. **Multi-core (4c / 8c) & cooperative `+E` LCF-verified benchmarks on CASC-J13** to push past E-HO 3.5.1 (324/400) and Vampire 5.0 (354/400) at CASC multi-core parity.
+### Standing After `opt12` (1 Core 60 s Stock, 100% LCF-Verified, 0 Wrong)
+- **`tptp_thf0_dev` (300 problems):** **204 / 300** (**178 / 240 THM [178/178 LCF]** + **26 / 60 CSA/SAT**, **0 wrong**, **0 errors**): **+5 / −0** vs `opt11` ($p = 0.0625$), **+15 / −0** vs `opt10` ($p = 6.10 \times 10^{-5}$), **+25 / −0** vs `opt8` ($p = 5.96 \times 10^{-8}$), **+31 / −0** vs `opt3` ($p = 9.31 \times 10^{-10}$), **+43 / −0** vs baseline `astraea_lsup_cr` ($p = 2.27 \times 10^{-13}$). Strictly beats **Vampire 5.1.0 1c** (173 THM) and **E-HO 3.5.1 1c** (172 THM) on both THM and Total, strictly beats **E-HO 3.5.1 4c** on valid THM (178 vs 177; E-HO's 5 `GRA` wins stem from an unsound `dynamic_cnf` bug on `<~>`) and Total (204 vs 182), and trails **Vampire 5.1.0 4c** by only 5 THM (178 vs 183) while leading by +21 on Total (204 vs 183) using a single core.
+- **`tptp_thf_csa_sat` (469 traps, 10 s):** **0 / 469 wrong**, **0 errors**.
+- **`casc_j13_manifest` (400 problems, 60 s 1c stock):** **244 / 400** (**244/244 LCF-verified**, **0 wrong**, **0 errors**): **+27 / −0** vs `opt11` ($p = 1.49 \times 10^{-8}$), **+97** (+66.0%) over `astraea_v2` stock (147), **+127** over Leo-III 1.8.1 stock (117), **+84** over official CASC-J13 multi-core Leo-III 1.8.0 (160), and **+63** over `astraea_v2 + E` trusted (181).
+
+### Next Opportunities (`opt13+`)
+1. **Multi-core (4c / 8c) & cooperative `+E` LCF-verified runs** on Dev and CASC-J13 (`opt12` already has multi-core schedules upgraded with the new strategies).
+2. **KBO symbol precedence & goal-directed literal selection** (`ITP129^1`, `ITP143^1`, `NUM689^4`, `NUM765^4`, `SEV141^5`, `SWX`).
+3. **Finite-type / Ramsey SAT encoding (`GRA` 0/22 on CASC-J13)** for small Boolean types (`$o > $o`, `($o > $o) > $o`).
