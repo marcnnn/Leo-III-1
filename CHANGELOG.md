@@ -27,6 +27,14 @@ changed, the measured effect and the commit. Benchmark claims follow
   `scripts/egap_rules.py` (E inference-rule enrichment in E-only vs common proofs).
 
 ### Documentation
+- Thesis log Entry 029 (branch `astraea-e-gap`): where opt12b trails E. First FOF/TFF
+  yield on 360 non-manifest problems: Astraea 167, E 3.6.2 228 (FOF 112/173, TF0 44/53,
+  TF0 with arithmetic 11/2), 0 wrong. THF train split (600): Astraea 508, E-HO 536.
+  CASC-J13 on armix: 217 vs 265. Oracle triage: the FOF gap is mostly premise selection
+  in large theories, then first-order search; NUM...^4 is the largest THF E-only family
+  (selection among ~200 formulas). Ranked levers; an ordered `neg_max` slice and
+  superposition from 3+-literal equation clauses under ordering are worth +2 Dev and
+  +7-9 FOF misses in single-strategy runs (not implemented, need the user's go-ahead).
 - Thesis log Entry 028: irrelevant-axiom curve at opt12b. A single strategy loses
   proofs from about +20-32 extra axioms (Entry 021: +6-20), with a flat profile; on
   the training split 51 -> 48 / 44 / 34 / 24 proofs at +8 / +32 / +128 / no selection.

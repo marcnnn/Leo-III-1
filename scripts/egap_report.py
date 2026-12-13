@@ -10,7 +10,7 @@ import collections, json, re, statistics, sys
 from pathlib import Path
 
 SOLVED = {"Theorem", "Unsatisfiable", "ContradictoryAxioms"}
-WRONG = {"CounterSatisfiable", "Satisfiable"}
+WRONG = {"CounterSatisfiable", "Satisfiable"}  # model answers; this script does not know expected statuses
 d = Path(sys.argv[1])
 to = 60.0
 cls = {}
@@ -30,7 +30,7 @@ def ok(r): return bool(r) and r["status"] in SOLVED and r["wall_s"] <= to + 1
 def fail_class(r):
     if r is None: return "missing"
     if r["rc"] == 137 and r["status"] == "none": return "killed(OOM?)"
-    if r["status"] in WRONG: return "WRONG:" + r["status"]
+    if r["status"] in WRONG: return "model:" + r["status"]  # check against the expected status
     if r["status"] in SOLVED: return "late" if not ok(r) else "solved"
     return r["status"]
 print(f"{d.name}: {len(probs)} problems, provers {provers}")
