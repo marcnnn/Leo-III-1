@@ -93,7 +93,7 @@ defmodule Astraea.Calculus.Induction do
 
     case tag do
       @tag_skolem ->
-        if match?({:arrow, _, _}, Map.get(arena.type_table, ty)), do: [], else: [term]
+        if match?({:arrow, _, _}, Arena.type_def(arena, ty)), do: [], else: [term]
 
       t when t in [@tag_app, @tag_eq, @tag_or] ->
         skolem_constants(arena, left) ++ skolem_constants(arena, right)
@@ -118,7 +118,7 @@ defmodule Astraea.Calculus.Induction do
         ]
   def instances(%Arena{} = arena, item, goals) do
     for {var_id, ty} <- Map.get(item, :fvars, MapSet.new()),
-        {:arrow, dom, cod} <- [Map.get(arena.type_table, ty)],
+        {:arrow, dom, cod} <- [Arena.type_def(arena, ty)],
         cod == Arena.ty_o(),
         {^dom, goal} <- goals,
         do: {var_id, goal}

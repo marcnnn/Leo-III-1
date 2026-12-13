@@ -109,6 +109,10 @@ defmodule Astraea.Calculus.FingerprintIndex do
   Samples `term_id` (beta-eta normal) at the fingerprint positions.
   """
   @spec fingerprint(Arena.t(), Arena.term_id()) :: fingerprint()
+  def fingerprint(%Arena{native: ref}, term_id) when not is_nil(ref) do
+    Native.nif_arena_fingerprint(ref, term_id)
+  end
+
   def fingerprint(%Arena{} = arena, term_id) do
     @positions
     |> Enum.map(&sample(arena, term_id, &1))

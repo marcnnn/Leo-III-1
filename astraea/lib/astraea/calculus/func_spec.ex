@@ -116,7 +116,7 @@ defmodule Astraea.Calculus.FuncSpec do
   """
   @spec split_fun_ty(Arena.t(), Arena.type_id()) :: {[Arena.type_id()], Arena.type_id()}
   def split_fun_ty(%Arena{} = arena, ty_id) do
-    case Map.get(arena.type_table, ty_id) do
+    case Arena.type_def(arena, ty_id) do
       {:arrow, dom, cod} ->
         {doms, res} = split_fun_ty(arena, cod)
         {[dom | doms], res}

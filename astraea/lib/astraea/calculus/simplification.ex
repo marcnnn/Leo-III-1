@@ -52,7 +52,7 @@ defmodule Astraea.Calculus.Simplification do
         {arena, inner}
 
       {@tag_const, _, _, sym, _} ->
-        case Map.get(arena.symbol_names, sym) do
+        case Arena.symbol_name(arena, sym) do
           "$true" -> Arena.mk_const(arena, "$false", :o)
           "$false" -> Arena.mk_const(arena, "$true", :o)
           _ -> Arena.mk_not(arena, term_id)

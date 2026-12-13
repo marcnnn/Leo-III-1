@@ -277,7 +277,7 @@ defmodule Astraea.Engine.LemmaTransfer do
   @doc "Structural form of a type id: `:o`, `:i`, `{:base, name}` or `{:arrow, dom, cod}`."
   @spec export_type(Arena.t(), Arena.type_id()) :: term()
   def export_type(%Arena{} = arena, ty) do
-    case Map.fetch!(arena.type_table, ty) do
+    case Arena.type_def(arena, ty) do
       {:arrow, dom, cod} -> {:arrow, export_type(arena, dom), export_type(arena, cod)}
       other -> other
     end
@@ -290,7 +290,7 @@ defmodule Astraea.Engine.LemmaTransfer do
 
     case tag do
       @tag_const ->
-        {{:c, export_type(arena, ty), Map.fetch!(arena.symbol_names, left)}, vars}
+        {{:c, export_type(arena, ty), Arena.symbol_name(arena, left)}, vars}
 
       @tag_bvar ->
         {{:b, export_type(arena, ty), left}, vars}

@@ -76,12 +76,11 @@ defmodule Astraea.Calculus.Unify do
           {arena, next_fvar, [%{}], 0}
 
         _ ->
-          case fo_unify(arena, pairs, %{}) do
+          case fo_unify_dispatch(arena, pairs) do
             :fail ->
               {arena, next_fvar, [], 0}
 
-            {:ok, raw_subst} ->
-              {arena, solved} = resolve_fo_subst(arena, raw_subst)
+            {:ok, arena, solved} ->
               {arena, next_fvar, [solved], 0}
 
             :fallback ->
@@ -112,12 +111,11 @@ defmodule Astraea.Calculus.Unify do
           {arena, next_fvar, [%{}], [], 0}
 
         _ ->
-          case fo_unify(arena, pairs, %{}) do
+          case fo_unify_dispatch(arena, pairs) do
             :fail ->
               {arena, next_fvar, [], [], 0}
 
-            {:ok, raw_subst} ->
-              {arena, solved} = resolve_fo_subst(arena, raw_subst)
+            {:ok, arena, solved} ->
               {arena, next_fvar, [solved], [], 0}
 
             :fallback ->
@@ -283,6 +281,28 @@ defmodule Astraea.Calculus.Unify do
   defp fo_eligible_opts?(opts) do
     Keyword.get(opts, :max_unifiers, @default_max_unifiers) >= 1 and
       Keyword.get(opts, :max_steps, @default_max_steps) >= 1
+  end
+
+  defp fo_unify_dispatch(%Arena{native: ref} = arena, pairs) when not is_nil(ref) do
+    case Astraea.Native.nif_arena_fo_unify(ref, pairs) do
+      {:ok, solved} -> {:ok, arena, solved}
+      :fail -> :fail
+      :fallback -> :fallback
+    end
+  end
+
+  defp fo_unify_dispatch(arena, pairs) do
+    case fo_unify(arena, pairs, %{}) do
+      :fail ->
+        :fail
+
+      {:ok, raw_subst} ->
+        {arena, solved} = resolve_fo_subst(arena, raw_subst)
+        {:ok, arena, solved}
+
+      :fallback ->
+        :fallback
+    end
   end
 
   defp fo_unify(_arena, [], subst), do: {:ok, subst}

@@ -43,7 +43,7 @@ defmodule Astraea.Engine.Fragment do
   end
 
   defp individual?(arena, term) do
-    match?({:base, _}, Map.get(arena.type_table, Arena.type_of(arena, term))) or
+    match?({:base, _}, Arena.type_def(arena, Arena.type_of(arena, term))) or
       Arena.type_of(arena, term) == Arena.ty_i()
   end
 end

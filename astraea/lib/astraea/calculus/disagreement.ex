@@ -93,7 +93,7 @@ defmodule Astraea.Calculus.Disagreement do
   defp constraint?(arena, term_id) do
     ty = Arena.type_of(arena, term_id)
 
-    (ty == Arena.ty_o() or match?({:arrow, _, _}, Map.get(arena.type_table, ty))) and
+    (ty == Arena.ty_o() or match?({:arrow, _, _}, Arena.type_def(arena, ty))) and
       not Terms.fvar?(arena, term_id) and
       not Arena.has_loose_bvar?(arena, term_id, 0)
   end

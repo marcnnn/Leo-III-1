@@ -158,7 +158,7 @@ defmodule Astraea.Calculus.Cpo do
   end
 
   defp ty_node(arena, ty) do
-    case Map.fetch!(arena.type_table, ty) do
+    case Arena.type_def(arena, ty) do
       {:arrow, dom, cod} -> {:arrow, dom, cod}
       _ -> :base
     end
@@ -502,7 +502,7 @@ defmodule Astraea.Calculus.Cpo do
       :error ->
         case Arena.get_node(st.arena, id) do
           {@tag_const, _, ty, sym, _} ->
-            case Map.get(st.arena.symbol_names, sym) do
+            case Arena.symbol_name(st.arena, sym) do
               "$true" -> {@key_true, 0}
               "$false" -> {@key_false, 0}
               _ -> {{1, sym}, arity(st.arena, ty)}

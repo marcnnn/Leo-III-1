@@ -220,7 +220,7 @@ defmodule Astraea.Engine.Csr do
   # `ProofChecker` allows resolving `{:pos, eq(l, r)}` with `{:neg, eq(r, l)}`.
   # Nested equations are matched syntactically so `subst_fvar` reproduces the exact term.
   defp match_flipped_atom(arena, pat_id, target_id) do
-    case {Map.fetch!(arena.nodes, pat_id), Map.fetch!(arena.nodes, target_id)} do
+    case {Arena.get_node(arena, pat_id), Arena.get_node(arena, target_id)} do
       {{@tag_eq, _, _, l, r}, {@tag_eq, _, _, s, t}} ->
         direct =
           with {:ok, s1} <- match_exact(arena, l, s, %{}),
@@ -251,6 +251,10 @@ defmodule Astraea.Engine.Csr do
   # Exact syntactic one-way matching: unlike `Arena.match_pattern/4`, `@tag_eq` is
   # matched only in direct `{lp, lt}, {rp, rt}` orientation so `subst_fvar` produces
   # the exact target literal (avoiding unmerged swapped duplicates in `:resolve`).
+  defp match_exact(%Arena{native: ref}, pat_id, target_id, subst) when not is_nil(ref) do
+    Astraea.Native.nif_arena_match_exact(ref, pat_id, target_id, subst)
+  end
+
   defp match_exact(arena, pat_id, target_id, subst) do
     nodes = arena.nodes
     {tp, fp, ty_p, lp, rp} = Map.fetch!(nodes, pat_id)
@@ -304,7 +308,7 @@ defmodule Astraea.Engine.Csr do
 
   defp strip_identity_bindings(arena, subst) do
     Enum.reduce(subst, subst, fn {var_id, term_id}, acc ->
-      case Map.fetch!(arena.nodes, term_id) do
+      case Arena.get_node(arena, term_id) do
         {@tag_fvar, _, _, ^var_id, _} -> Map.delete(acc, var_id)
         _ -> acc
       end

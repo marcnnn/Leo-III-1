@@ -94,7 +94,7 @@ defmodule Astraea.Calculus.Cnf do
 
     {branches, ctx} =
       Enum.map_reduce(rules, ctx, fn rule, ctx ->
-        {:ok, arena, new} = ProofChecker.expand_literal(ctx.arena, lit, rule)
+        {:ok, arena, new} = ProofChecker.expand_literal(Arena.sync_meta(ctx.arena), lit, rule)
         child = lits |> MapSet.delete(lit) |> MapSet.union(MapSet.new(new))
         {ctx, sub} = expand_clause(%{ctx | arena: arena}, child)
         {{rule, child, sub}, ctx}

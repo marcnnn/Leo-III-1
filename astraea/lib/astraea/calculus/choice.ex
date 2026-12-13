@@ -58,13 +58,13 @@ defmodule Astraea.Calculus.Choice do
              true <- p_fvar != x_fvar,
              {@tag_fvar, _, p_ty, p_var_id, _} <- Arena.get_node(arena, p_fvar),
              {@tag_fvar, _, x_ty, x_var_id, _} <- Arena.get_node(arena, x_fvar),
-             {:arrow, dom_ty, o_ty} <- Map.get(arena.type_table, p_ty),
+             {:arrow, dom_ty, o_ty} <- Arena.type_def(arena, p_ty),
              true <- o_ty == Arena.ty_o() and x_ty == dom_ty,
              {^p_fvar, [f_app]} <- Terms.spine(arena, pos_atom),
              {f_head, [^p_fvar]} <- Terms.spine(arena, f_app),
              true <- f_head != p_fvar and f_head != x_fvar,
              f_ty <- Arena.type_of(arena, f_head),
-             {:arrow, ^p_ty, ^dom_ty} <- Map.get(arena.type_table, f_ty) do
+             {:arrow, ^p_ty, ^dom_ty} <- Arena.type_def(arena, f_ty) do
           {:ok,
            %{
              choice_head: f_head,
@@ -135,8 +135,8 @@ defmodule Astraea.Calculus.Choice do
   end
 
   defp choice_type?(arena, ty) do
-    with {:arrow, p_ty, t} <- Map.get(arena.type_table, ty),
-         {:arrow, ^t, o} <- Map.get(arena.type_table, p_ty) do
+    with {:arrow, p_ty, t} <- Arena.type_def(arena, ty),
+         {:arrow, ^t, o} <- Arena.type_def(arena, p_ty) do
       o == Arena.ty_o()
     else
       _ -> false

@@ -88,7 +88,7 @@ defmodule Astraea.Calculus.RenameCnf do
 
     case Arena.get_node(arena, t) do
       {@tag_const, _, _, sym, _} ->
-        case {Map.fetch!(arena.symbol_names, sym), pol} do
+        case {Arena.symbol_name(arena, sym), pol} do
           {"$true", :pos} -> {st, []}
           {"$true", :neg} -> {st, [[]]}
           {"$false", :pos} -> {st, [[]]}
@@ -126,7 +126,7 @@ defmodule Astraea.Calculus.RenameCnf do
   end
 
   defp equation(st, t, l, r, pol) do
-    case Map.fetch!(st.arena.type_table, Arena.type_of(st.arena, l)) do
+    case Arena.type_def(st.arena, Arena.type_of(st.arena, l)) do
       :o when st.ext -> iff(st, l, r, pol)
       {:arrow, dom, _cod} when st.ext -> cnf_ext(st, l, r, dom, pol)
       _ -> {st, [[{pol, t}]]}

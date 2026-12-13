@@ -53,12 +53,27 @@ defmodule Astraea.Engine.Subsumption do
   @spec clause_fv(Arena.t(), Enumerable.t()) :: FVIndex.fv()
   def clause_fv(%Arena{}, %MapSet{map: map}) when map_size(map) == 0, do: @zero_fv
 
+  def clause_fv(%Arena{native: ref}, %MapSet{map: map}) when not is_nil(ref) do
+    Astraea.Native.nif_arena_clause_fv(ref, :maps.keys(map))
+  end
+
   def clause_fv(%Arena{} = arena, %MapSet{map: map}) do
     do_clause_fv_list(arena, :maps.keys(map))
   end
 
+  def clause_fv(%Arena{native: ref}, lits) when is_list(lits) and not is_nil(ref) do
+    if lits == [], do: @zero_fv, else: Astraea.Native.nif_arena_clause_fv(ref, lits)
+  end
+
   def clause_fv(%Arena{} = arena, lits) when is_list(lits) do
     do_clause_fv_list(arena, lits)
+  end
+
+  def clause_fv(%Arena{native: ref}, lits) when not is_nil(ref) do
+    case Enum.to_list(lits) do
+      [] -> @zero_fv
+      list -> Astraea.Native.nif_arena_clause_fv(ref, list)
+    end
   end
 
   def clause_fv(%Arena{} = arena, lits) do
@@ -70,6 +85,11 @@ defmodule Astraea.Engine.Subsumption do
   (for backward demodulation candidates): one literal, at least its symbols.
   """
   @spec term_query_fv(Arena.t(), Arena.term_id()) :: FVIndex.fv()
+  def term_query_fv(%Arena{native: ref}, term) when not is_nil(ref) do
+    symbols = Astraea.Native.nif_arena_count_symbols(ref, term)
+    {1, 0, symbols, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+  end
+
   def term_query_fv(%Arena{} = arena, term) do
     {symbols, _memo} = count_symbols(arena, term, %{})
     {1, 0, symbols, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -331,6 +351,26 @@ defmodule Astraea.Engine.Subsumption do
 
   def subsumes?(%Arena{}, c, d, :trivial),
     do: MapSet.size(c.lits) <= MapSet.size(d.lits) and MapSet.subset?(c.lits, d.lits)
+
+  def subsumes?(%Arena{native: ref}, c, d, :matching) when not is_nil(ref) do
+    c_size = MapSet.size(c.lits)
+
+    c_size <= MapSet.size(d.lits) and
+      (MapSet.subset?(c.lits, d.lits) or
+         case c_size do
+           0 ->
+             true
+
+           _ ->
+             c_list =
+               case c do
+                 %{lits_by_weight: lits} -> lits
+                 _ -> :maps.keys(c.lits.map)
+               end
+
+             Astraea.Native.nif_arena_subsumes(ref, c_list, :maps.keys(d.lits.map))
+         end)
+  end
 
   def subsumes?(%Arena{} = arena, c, d, :matching) do
     c_size = MapSet.size(c.lits)

@@ -45,7 +45,7 @@ defmodule Astraea.Calculus.SpecialInstances do
 
   # Case 1: Boolean predicate X: T -> $o
   defp predicate_instances(arena, ty_id) do
-    case Map.get(arena.type_table, ty_id) do
+    case Arena.type_def(arena, ty_id) do
       {:arrow, dom, cod} when cod == 0 or cod == :o ->
         {arena, t_true} = Arena.mk_const(arena, "$true", Arena.ty_o())
         {arena, lam_true} = Arena.mk_lam(arena, dom, t_true)
@@ -62,7 +62,7 @@ defmodule Astraea.Calculus.SpecialInstances do
 
   # Case 2: Identity function X: T -> T
   defp identity_instances(arena, ty_id) do
-    case Map.get(arena.type_table, ty_id) do
+    case Arena.type_def(arena, ty_id) do
       {:arrow, dom, cod} when dom == cod ->
         {arena, z} = Arena.mk_bvar(arena, 0, dom)
         {arena, lam_id} = Arena.mk_lam(arena, dom, z)
@@ -75,9 +75,9 @@ defmodule Astraea.Calculus.SpecialInstances do
 
   # Case 3: Choice operator X: (T -> $o) -> T
   defp choice_instances(arena, ty_id, choice_heads) do
-    case Map.get(arena.type_table, ty_id) do
+    case Arena.type_def(arena, ty_id) do
       {:arrow, pred_ty, cod} ->
-        case Map.get(arena.type_table, pred_ty) do
+        case Arena.type_def(arena, pred_ty) do
           {:arrow, dom, o_ty} when dom == cod ->
             if o_ty == 0 or o_ty == :o or o_ty == Arena.ty_o() do
               choice_op =

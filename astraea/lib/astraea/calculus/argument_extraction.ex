@@ -217,7 +217,7 @@ defmodule Astraea.Calculus.ArgumentExtraction do
   defp applicable?(arena, head) do
     case Arena.get_node(arena, head) do
       {@tag_const, _, _, sym, _} ->
-        not String.starts_with?(Map.fetch!(arena.symbol_names, sym), "$")
+        not String.starts_with?(Arena.symbol_name(arena, sym, ""), "$")
 
       {tag, _, _, _, _} ->
         tag in [@tag_fvar, @tag_bvar, @tag_skolem]
@@ -259,8 +259,8 @@ defmodule Astraea.Calculus.ArgumentExtraction do
   defp interpreted_function?(arena, head) do
     case Arena.get_node(arena, head) do
       {@tag_const, _, ty, sym, _} ->
-        String.starts_with?(Map.fetch!(arena.symbol_names, sym), "$") and
-          match?({:arrow, _, _}, Map.fetch!(arena.type_table, ty))
+        String.starts_with?(Arena.symbol_name(arena, sym, ""), "$") and
+          match?({:arrow, _, _}, Arena.type_def(arena, ty))
 
       _ ->
         false
@@ -275,7 +275,7 @@ defmodule Astraea.Calculus.ArgumentExtraction do
   end
 
   defp result_type(arena, ty) do
-    case Map.fetch!(arena.type_table, ty) do
+    case Arena.type_def(arena, ty) do
       {:arrow, _dom, cod} -> result_type(arena, cod)
       _ -> ty
     end

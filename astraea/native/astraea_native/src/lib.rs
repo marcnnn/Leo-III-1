@@ -1,3 +1,5 @@
+mod arena;
+
 use rustler::{Atom, Binary, NifResult, ResourceArc};
 use std::collections::HashSet;
 use std::sync::Mutex;

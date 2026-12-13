@@ -208,6 +208,10 @@ defmodule Astraea.Engine.Demodulator do
   variables, not below `forall` (outermost first).
   """
   @spec redex_positions(Arena.t(), Arena.term_id()) :: [Arena.term_id()]
+  def redex_positions(%Arena{native: ref}, term) when not is_nil(ref) do
+    Astraea.Native.nif_arena_redex_positions(ref, term)
+  end
+
   def redex_positions(%Arena{nodes: nodes}, term) do
     {acc, _seen, _memo} = positions(nodes, term, true, [], %{}, %{})
     Enum.reverse(acc)
@@ -317,6 +321,10 @@ defmodule Astraea.Engine.Demodulator do
   """
   @spec idempotent?(Arena.t(), Arena.subst()) :: boolean()
   def idempotent?(%Arena{}, subst) when map_size(subst) == 0, do: true
+
+  def idempotent?(%Arena{native: ref}, subst) when not is_nil(ref) do
+    Astraea.Native.nif_arena_subst_idempotent(ref, subst)
+  end
 
   def idempotent?(%Arena{} = arena, subst) do
     subst_size = map_size(subst)

@@ -171,9 +171,9 @@ defmodule Astraea.Input.Arith do
   @spec numeral_value(Arena.t(), Arena.term_id()) :: value() | nil
   def numeral_value(%Arena{} = arena, id) do
     with {@tag_const, _, ty, sym, _} <- Arena.get_node(arena, id),
-         {:base, sort} <- Map.get(arena.type_table, ty),
+         {:base, sort} <- Arena.type_def(arena, ty),
          kind when kind != nil <- sort_kind(sort),
-         name when is_binary(name) <- Map.get(arena.symbol_names, sym),
+         name when is_binary(name) <- Arena.symbol_name(arena, sym),
          {:ok, v} <- parse_canonical(kind, name) do
       v
     else
@@ -362,7 +362,7 @@ defmodule Astraea.Input.Arith do
     {head, args} = spine(arena, app, [])
 
     with {@tag_const, _, _, sym, _} <- Arena.get_node(arena, head),
-         op when is_binary(op) <- Map.get(arena.symbol_names, sym),
+         op when is_binary(op) <- Arena.symbol_name(arena, sym),
          true <- op in @operators,
          values when is_list(values) <- numerals(arena, args),
          true <- length(values) == arity(op),

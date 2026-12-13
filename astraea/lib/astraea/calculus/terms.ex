@@ -127,7 +127,7 @@ defmodule Astraea.Calculus.Terms do
   @spec const_named?(Arena.t(), Arena.term_id(), String.t()) :: boolean()
   def const_named?(%Arena{} = arena, term_id, name) do
     case Arena.get_node(arena, term_id) do
-      {@tag_const, _, _, sym, _} -> Map.get(arena.symbol_names, sym) == name
+      {@tag_const, _, _, sym, _} -> Arena.symbol_name(arena, sym) == name
       _ -> false
     end
   end
@@ -158,7 +158,7 @@ defmodule Astraea.Calculus.Terms do
   """
   @spec arrow_types(Arena.t(), Arena.type_id()) :: {[Arena.type_id()], Arena.type_id()}
   def arrow_types(%Arena{} = arena, ty) do
-    case Map.fetch!(arena.type_table, ty) do
+    case Arena.type_def(arena, ty) do
       {:arrow, dom, cod} ->
         {doms, base} = arrow_types(arena, cod)
         {[dom | doms], base}
@@ -181,7 +181,7 @@ defmodule Astraea.Calculus.Terms do
   @doc "Returns the domain type if `ty` is an arrow type, `nil` otherwise."
   @spec arrow_domain(Arena.t(), Arena.type_id()) :: Arena.type_id() | nil
   def arrow_domain(%Arena{} = arena, ty) do
-    case Map.fetch!(arena.type_table, ty) do
+    case Arena.type_def(arena, ty) do
       {:arrow, dom, _cod} -> dom
       _ -> nil
     end
@@ -248,6 +248,13 @@ defmodule Astraea.Calculus.Terms do
   """
   @spec rename_loose(Arena.t(), Arena.term_id(), %{non_neg_integer() => non_neg_integer()}) ::
           {:ok, Arena.t(), Arena.term_id()} | :error
+  def rename_loose(%Arena{native: ref} = arena, term_id, renaming) when not is_nil(ref) do
+    case Astraea.Native.nif_arena_rename_loose(ref, term_id, renaming) do
+      {:ok, renamed} -> {:ok, arena, renamed}
+      :error -> :error
+    end
+  end
+
   def rename_loose(%Arena{} = arena, term_id, renaming) do
     {arena, renamed, _memo} = rename_loose!(arena, term_id, renaming, 0, %{})
     {:ok, arena, renamed}

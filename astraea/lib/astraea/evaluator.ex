@@ -529,7 +529,7 @@ defmodule Astraea.Evaluator do
   defp truth(%Arena{} = arena, false), do: Arena.mk_const(arena, "$false", :o)
 
   defp arithmetic?(%Arena{} = arena) do
-    Enum.any?(["$int", "$rat", "$real"], &Map.has_key?(arena.types, {:base, &1}))
+    Enum.any?(["$int", "$rat", "$real"], &Arena.has_base_type?(arena, &1))
   end
 
   defp distinct_constants?(%Arena{} = arena, l_val, r_val, opts) do

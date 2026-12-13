@@ -126,7 +126,7 @@ defmodule Astraea.Engine.ClauseModel do
     {tag, _flags, _ty, left, right} = Arena.get_node(arena, id)
 
     case tag do
-      1 -> {Map.get(arena.symbol_names, left, :const), args}
+      1 -> {Arena.symbol_name(arena, left, :const), args}
       4 -> spine(arena, left, [right | args])
       6 -> {:eq, [left, right | args]}
       7 -> {:not, [left | args]}

@@ -15,6 +15,8 @@ defmodule Astraea.Arena do
 
   import Bitwise
 
+  alias Astraea.Native
+
   @type type_id :: non_neg_integer()
   @type term_id :: non_neg_integer()
   @type subst :: %{non_neg_integer() => term_id()}
@@ -80,7 +82,10 @@ defmodule Astraea.Arena do
             memo: %{},
             norm_memo: %{},
             # `{weight, free-variable multiset}` per node, see `term_weight_and_vars/2`.
-            kbo_meta: %{}
+            kbo_meta: %{},
+            # Optional worker-private Rustler `ResourceArc<Mutex<NativeArena>>`.
+            # `nil` in pure-Elixir mode (Lowering, Clausifier, ETS cache, ProofChecker, tests).
+            native: nil
 
   @type t :: %__MODULE__{}
 
@@ -91,6 +96,182 @@ defmodule Astraea.Arena do
     {arena, _} = mk_const(arena, "$false", :o)
     arena
   end
+
+  @doc "Returns true iff `arena` is backed by a worker-private native Rustler arena."
+  @spec native?(t()) :: boolean()
+  def native?(%__MODULE__{native: ref}), do: not is_nil(ref)
+
+  @doc """
+  Uploads a pure-Elixir `%Arena{}` into a worker-private Rustler
+  `ResourceArc<Mutex<NativeArena>>`. Idempotent if already native.
+  """
+  @spec to_native(t()) :: t()
+  def to_native(%__MODULE__{native: ref} = arena) when not is_nil(ref), do: arena
+
+  def to_native(%__MODULE__{} = arena) do
+    nodes_bin = to_flat_binary(arena)
+
+    types_list =
+      if arena.next_type_id == 0 do
+        []
+      else
+        for id <- 0..(arena.next_type_id - 1), do: Map.fetch!(arena.type_table, id)
+      end
+
+    symbols_list =
+      if arena.next_symbol_id <= 1 do
+        []
+      else
+        for id <- 1..(arena.next_symbol_id - 1), do: Map.fetch!(arena.symbol_names, id)
+      end
+
+    ref = Native.nif_arena_from_elixir(nodes_bin, types_list, symbols_list)
+
+    %{
+      arena
+      | nodes: %{},
+        node_index: %{},
+        memo: %{},
+        norm_memo: %{},
+        kbo_meta: %{},
+        native: ref
+    }
+  end
+
+  @doc """
+  Exports a native-backed `%Arena{}` back into a 100% pure-Elixir `%Arena{native: nil}`
+  so `Astraea.ProofChecker.verify_refutation/2` and callers inspect pure Elixir data.
+  Idempotent if already pure Elixir.
+  """
+  @spec to_elixir(t()) :: t()
+  def to_elixir(%__MODULE__{native: nil} = arena), do: arena
+
+  def to_elixir(%__MODULE__{native: ref}) do
+    {nodes_bin, types_list, symbols_list} = Native.nif_arena_to_elixir(ref)
+    {nodes_pairs, index_pairs} = decode_flat_nodes(nodes_bin, 0, [], [])
+
+    {types_pairs, type_table_pairs, next_type_id} =
+      Enum.reduce(types_list, {[], [], 0}, fn td, {ts, tt, id} ->
+        {[{td, id} | ts], [{id, td} | tt], id + 1}
+      end)
+
+    {syms_pairs, sym_names_pairs, next_sym_id} =
+      Enum.reduce(symbols_list, {[], [], 1}, fn name, {ss, sn, id} ->
+        {[{name, id} | ss], [{id, name} | sn], id + 1}
+      end)
+
+    %__MODULE__{
+      types: :maps.from_list(types_pairs),
+      type_table: :maps.from_list(type_table_pairs),
+      next_type_id: next_type_id,
+      nodes: :maps.from_list(nodes_pairs),
+      node_index: :maps.from_list(index_pairs),
+      symbols: :maps.from_list(syms_pairs),
+      symbol_names: :maps.from_list(sym_names_pairs),
+      next_symbol_id: next_sym_id,
+      memo: %{},
+      norm_memo: %{},
+      kbo_meta: %{},
+      native: nil
+    }
+  end
+
+  defp decode_flat_nodes(<<>>, _id, nodes_acc, idx_acc), do: {nodes_acc, idx_acc}
+
+  defp decode_flat_nodes(
+         <<tag::8, flags::8, ty::16-big, left::32-big, right::32-big, rest::binary>>,
+         id,
+         nodes_acc,
+         idx_acc
+       ) do
+    node = {tag, flags, ty, left, right}
+    decode_flat_nodes(rest, id + 1, [{id, node} | nodes_acc], [{node, id} | idx_acc])
+  end
+
+  @doc "Returns the number of interned term nodes."
+  @spec node_count(t()) :: non_neg_integer()
+  def node_count(%__MODULE__{native: nil, nodes: nodes}), do: map_size(nodes)
+  def node_count(%__MODULE__{native: ref}), do: Native.nif_arena_node_count(ref)
+
+  @doc """
+  Syncs any newly interned types/symbols from a native arena into the Elixir
+  read-through caches (`types`, `type_table`, `symbols`, `symbol_names`).
+  No-op when pure Elixir or when no new types/symbols were created in Rust.
+  """
+  @spec sync_meta(t()) :: t()
+  def sync_meta(%__MODULE__{native: nil} = arena), do: arena
+
+  def sync_meta(%__MODULE__{native: ref} = arena) do
+    case Native.nif_arena_sync_meta(ref, arena.next_type_id, arena.next_symbol_id) do
+      :ok ->
+        arena
+
+      {:sync, new_types, new_syms} ->
+        {types, type_table, next_ty} =
+          Enum.reduce(
+            new_types,
+            {arena.types, arena.type_table, arena.next_type_id},
+            fn {id, td}, {ts, tt, nt} ->
+              {Map.put(ts, td, id), Map.put(tt, id, td), max(nt, id + 1)}
+            end
+          )
+
+        {symbols, symbol_names, next_sym} =
+          Enum.reduce(
+            new_syms,
+            {arena.symbols, arena.symbol_names, arena.next_symbol_id},
+            fn {id, name}, {ss, sn, ns} ->
+              {Map.put(ss, name, id), Map.put(sn, id, name), max(ns, id + 1)}
+            end
+          )
+
+        %{
+          arena
+          | types: types,
+            type_table: type_table,
+            next_type_id: next_ty,
+            symbols: symbols,
+            symbol_names: symbol_names,
+            next_symbol_id: next_sym
+        }
+    end
+  end
+
+  @doc "Looks up the type definition for `ty_id` (read-through for native arenas)."
+  @spec type_def(t(), type_id()) :: term()
+  def type_def(%__MODULE__{type_table: tt, native: nil}, ty_id), do: Map.get(tt, ty_id)
+
+  def type_def(%__MODULE__{type_table: tt, native: ref}, ty_id) do
+    case tt do
+      %{^ty_id => def_} -> def_
+      _ -> Native.nif_arena_type_def(ref, ty_id)
+    end
+  end
+
+  @doc "Looks up the symbol name for `sym_id` (read-through for native arenas)."
+  @spec symbol_name(t(), non_neg_integer(), term()) :: term()
+  def symbol_name(arena, sym_id, default \\ nil)
+
+  def symbol_name(%__MODULE__{symbol_names: sn, native: nil}, sym_id, default),
+    do: Map.get(sn, sym_id, default)
+
+  def symbol_name(%__MODULE__{symbol_names: sn, native: ref}, sym_id, default) do
+    case sn do
+      %{^sym_id => name} ->
+        name
+
+      _ ->
+        case Native.nif_arena_symbol_name(ref, sym_id) do
+          nil -> default
+          name -> name
+        end
+    end
+  end
+
+  @doc "Returns true iff base type `{:base, name}` has been interned."
+  @spec has_base_type?(t(), String.t()) :: boolean()
+  def has_base_type?(%__MODULE__{types: types}, name) when is_binary(name),
+    do: Map.has_key?(types, {:base, name})
 
   @spec ty_o() :: type_id()
   def ty_o, do: @ty_o
@@ -104,6 +285,29 @@ defmodule Astraea.Arena do
   @spec intern_type(t(), term()) :: {t(), type_id()}
   def intern_type(%__MODULE__{} = arena, :o), do: {arena, @ty_o}
   def intern_type(%__MODULE__{} = arena, :i), do: {arena, @ty_i}
+
+  def intern_type(%__MODULE__{native: ref} = arena, {:arrow, dom, cod}) when not is_nil(ref) do
+    {arena, dom_id} = intern_type(arena, dom)
+    {arena, cod_id} = intern_type(arena, cod)
+    key = {:arrow, dom_id, cod_id}
+
+    case arena.types do
+      %{^key => id} ->
+        {arena, id}
+
+      _ ->
+        id = Native.nif_arena_intern_type(ref, key)
+
+        arena = %{
+          arena
+          | types: Map.put(arena.types, key, id),
+            type_table: Map.put(arena.type_table, id, key),
+            next_type_id: max(arena.next_type_id, id + 1)
+        }
+
+        {arena, id}
+    end
+  end
 
   def intern_type(%__MODULE__{} = arena, {:arrow, dom, cod}) do
     {arena, dom_id} = intern_type(arena, dom)
@@ -122,6 +326,28 @@ defmodule Astraea.Arena do
           | types: Map.put(arena.types, key, id),
             type_table: Map.put(arena.type_table, id, key),
             next_type_id: id + 1
+        }
+
+        {arena, id}
+    end
+  end
+
+  def intern_type(%__MODULE__{native: ref} = arena, {:base, name})
+      when is_binary(name) and not is_nil(ref) do
+    key = {:base, name}
+
+    case arena.types do
+      %{^key => id} ->
+        {arena, id}
+
+      _ ->
+        id = Native.nif_arena_intern_type(ref, key)
+
+        arena = %{
+          arena
+          | types: Map.put(arena.types, key, id),
+            type_table: Map.put(arena.type_table, id, key),
+            next_type_id: max(arena.next_type_id, id + 1)
         }
 
         {arena, id}
@@ -154,8 +380,12 @@ defmodule Astraea.Arena do
   end
 
   @spec type_of(t(), term_id()) :: type_id()
-  def type_of(%__MODULE__{nodes: nodes}, term_id) do
+  def type_of(%__MODULE__{native: nil, nodes: nodes}, term_id) do
     elem(Map.fetch!(nodes, term_id), 2)
+  end
+
+  def type_of(%__MODULE__{native: ref}, term_id) do
+    elem(Native.nif_arena_get_node(ref, term_id), 2)
   end
 
   @doc """
@@ -197,6 +427,18 @@ defmodule Astraea.Arena do
         ) ::
           {t(), term_id()}
   def intern_node(
+        %__MODULE__{native: ref} = arena,
+        tag,
+        flags,
+        type_id,
+        left,
+        right
+      )
+      when not is_nil(ref) do
+    {arena, Native.nif_arena_intern_node(ref, tag, flags, type_id, left, right)}
+  end
+
+  def intern_node(
         %__MODULE__{nodes: nodes, node_index: idx, kbo_meta: meta} = arena,
         tag,
         flags,
@@ -225,6 +467,26 @@ defmodule Astraea.Arena do
   end
 
   @spec intern_symbol(t(), String.t()) :: {t(), non_neg_integer()}
+  def intern_symbol(%__MODULE__{native: ref} = arena, name)
+      when is_binary(name) and not is_nil(ref) do
+    case arena.symbols do
+      %{^name => sym_id} ->
+        {arena, sym_id}
+
+      _ ->
+        sym_id = Native.nif_arena_intern_symbol(ref, name)
+
+        arena = %{
+          arena
+          | symbols: Map.put(arena.symbols, name, sym_id),
+            symbol_names: Map.put(arena.symbol_names, sym_id, name),
+            next_symbol_id: max(arena.next_symbol_id, sym_id + 1)
+        }
+
+        {arena, sym_id}
+    end
+  end
+
   def intern_symbol(%__MODULE__{} = arena, name) when is_binary(name) do
     case Map.fetch(arena.symbols, name) do
       {:ok, sym_id} ->
@@ -246,6 +508,10 @@ defmodule Astraea.Arena do
 
   @doc "Looks up an already-interned constant term_id without allocating."
   @spec lookup_const(t(), String.t(), term()) :: term_id() | nil
+  def lookup_const(%__MODULE__{native: ref}, name, ty) when not is_nil(ref) do
+    Native.nif_arena_lookup_const(ref, name, ty)
+  end
+
   def lookup_const(%__MODULE__{} = arena, name, ty) do
     with {:ok, ty_id} <- if(is_integer(ty), do: {:ok, ty}, else: Map.fetch(arena.types, ty)),
          {:ok, sym_id} <- Map.fetch(arena.symbols, name) do
@@ -256,6 +522,9 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_const(t(), String.t(), term()) :: {t(), term_id()}
+  def mk_const(%__MODULE__{native: ref} = arena, name, ty) when not is_nil(ref) do
+    {arena, Native.nif_arena_mk_const(ref, name, ty)}
+  end
 
   def mk_const(%__MODULE__{} = arena, name, ty) do
     {arena, ty_id} = intern_type(arena, ty)
@@ -264,6 +533,11 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_bvar(t(), non_neg_integer(), term()) :: {t(), term_id()}
+  def mk_bvar(%__MODULE__{native: ref} = arena, de_bruijn_idx, ty)
+      when de_bruijn_idx >= 0 and not is_nil(ref) do
+    {arena, Native.nif_arena_mk_bvar(ref, de_bruijn_idx, ty)}
+  end
+
   def mk_bvar(%__MODULE__{} = arena, de_bruijn_idx, ty) when de_bruijn_idx >= 0 do
     {arena, ty_id} = intern_type(arena, ty)
     ld = if de_bruijn_idx < 30, do: de_bruijn_idx + 1, else: @loose_depth_cap
@@ -271,12 +545,21 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_fvar(t(), non_neg_integer(), term()) :: {t(), term_id()}
+  def mk_fvar(%__MODULE__{native: ref} = arena, var_id, ty)
+      when var_id >= 0 and not is_nil(ref) do
+    {arena, Native.nif_arena_mk_fvar(ref, var_id, ty)}
+  end
+
   def mk_fvar(%__MODULE__{} = arena, var_id, ty) when var_id >= 0 do
     {arena, ty_id} = intern_type(arena, ty)
     intern_node(arena, @tag_fvar, @flag_has_fvar, ty_id, var_id, 0)
   end
 
   @spec mk_app(t(), term_id(), term_id()) :: {t(), term_id()}
+  def mk_app(%__MODULE__{native: ref} = arena, fun_id, arg_id) when not is_nil(ref) do
+    {arena, Native.nif_arena_mk_app(ref, fun_id, arg_id)}
+  end
+
   def mk_app(%__MODULE__{nodes: nodes, type_table: type_table} = arena, fun_id, arg_id) do
     {_, f_flags, f_ty, _, _} = Map.fetch!(nodes, fun_id)
     {_, a_flags, a_ty, _, _} = Map.fetch!(nodes, arg_id)
@@ -293,6 +576,10 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_lam(t(), term(), term_id()) :: {t(), term_id()}
+  def mk_lam(%__MODULE__{native: ref} = arena, var_ty, body_id) when not is_nil(ref) do
+    {arena, Native.nif_arena_mk_lam(ref, var_ty, body_id)}
+  end
+
   def mk_lam(%__MODULE__{nodes: nodes} = arena, var_ty, body_id) do
     {arena, dom_id} = intern_type(arena, var_ty)
     {_, b_flags, cod_id, _, _} = Map.fetch!(nodes, body_id)
@@ -301,6 +588,10 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_eq(t(), term_id(), term_id()) :: {t(), term_id()}
+  def mk_eq(%__MODULE__{native: ref} = arena, lhs_id, rhs_id) when not is_nil(ref) do
+    {arena, Native.nif_arena_mk_eq(ref, lhs_id, rhs_id)}
+  end
+
   def mk_eq(%__MODULE__{nodes: nodes} = arena, lhs_id, rhs_id) do
     {_, l_flags, l_ty, _, _} = Map.fetch!(nodes, lhs_id)
     {_, r_flags, r_ty, _, _} = Map.fetch!(nodes, rhs_id)
@@ -313,6 +604,10 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_not(t(), term_id()) :: {t(), term_id()}
+  def mk_not(%__MODULE__{native: ref} = arena, arg_id) when not is_nil(ref) do
+    {arena, Native.nif_arena_mk_not(ref, arg_id)}
+  end
+
   def mk_not(%__MODULE__{nodes: nodes} = arena, arg_id) do
     {_, flags, ty_id, _, _} = Map.fetch!(nodes, arg_id)
 
@@ -324,6 +619,10 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_or(t(), term_id(), term_id()) :: {t(), term_id()}
+  def mk_or(%__MODULE__{native: ref} = arena, lhs_id, rhs_id) when not is_nil(ref) do
+    {arena, Native.nif_arena_mk_or(ref, lhs_id, rhs_id)}
+  end
+
   def mk_or(%__MODULE__{nodes: nodes} = arena, lhs_id, rhs_id) do
     {_, l_flags, l_ty, _, _} = Map.fetch!(nodes, lhs_id)
     {_, r_flags, r_ty, _, _} = Map.fetch!(nodes, rhs_id)
@@ -355,6 +654,10 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_forall(t(), term(), term_id()) :: {t(), term_id()}
+  def mk_forall(%__MODULE__{native: ref} = arena, var_ty, body_id) when not is_nil(ref) do
+    {arena, Native.nif_arena_mk_forall(ref, var_ty, body_id)}
+  end
+
   def mk_forall(%__MODULE__{nodes: nodes} = arena, var_ty, body_id) do
     {arena, dom_id} = intern_type(arena, var_ty)
     {_, b_flags, cod_id, _, _} = Map.fetch!(nodes, body_id)
@@ -393,6 +696,19 @@ defmodule Astraea.Arena do
   end
 
   @spec mk_comb(t(), :s | :k | :i | :b | :c, term()) :: {t(), term_id()}
+  def mk_comb(%__MODULE__{native: ref} = arena, comb, ty) when not is_nil(ref) do
+    comb_id =
+      case comb do
+        :s -> @comb_s
+        :k -> @comb_k
+        :i -> @comb_i
+        :b -> @comb_b
+        :c -> @comb_c
+      end
+
+    {arena, Native.nif_arena_mk_comb(ref, comb_id, ty)}
+  end
+
   def mk_comb(%__MODULE__{} = arena, comb, ty) do
     {arena, ty_id} = intern_type(arena, ty)
 
@@ -410,7 +726,8 @@ defmodule Astraea.Arena do
 
   @spec get_node(t(), term_id()) ::
           {non_neg_integer(), non_neg_integer(), type_id(), non_neg_integer(), non_neg_integer()}
-  def get_node(%__MODULE__{nodes: nodes}, id), do: Map.fetch!(nodes, id)
+  def get_node(%__MODULE__{native: nil, nodes: nodes}, id), do: Map.fetch!(nodes, id)
+  def get_node(%__MODULE__{native: ref}, id), do: Native.nif_arena_get_node(ref, id)
 
   # ---------------------------------------------------------------------------
   # Reference De Bruijn Shifting, Substitution, and Beta-Eta Normalization
@@ -421,6 +738,10 @@ defmodule Astraea.Arena do
   """
   @spec shift(t(), term_id(), integer(), non_neg_integer()) :: {t(), term_id()}
   def shift(%__MODULE__{} = arena, term_id, 0, _cutoff), do: {arena, term_id}
+
+  def shift(%__MODULE__{native: ref} = arena, term_id, delta, cutoff) when not is_nil(ref) do
+    {arena, Native.nif_arena_shift(ref, term_id, delta, cutoff)}
+  end
 
   def shift(%__MODULE__{nodes: nodes, memo: memo} = arena, term_id, delta, cutoff) do
     {tag, flags, ty_id, left, right} = Map.fetch!(nodes, term_id)
@@ -487,6 +808,11 @@ defmodule Astraea.Arena do
   Substitutes bound variable `bvar_idx` with `replacement_id` inside `body_id`.
   """
   @spec subst_bvar(t(), term_id(), non_neg_integer(), term_id()) :: {t(), term_id()}
+  def subst_bvar(%__MODULE__{native: ref} = arena, body_id, bvar_idx, replacement_id)
+      when not is_nil(ref) do
+    {arena, Native.nif_arena_subst_bvar(ref, body_id, bvar_idx, replacement_id)}
+  end
+
   def subst_bvar(%__MODULE__{nodes: nodes, memo: memo} = arena, body_id, bvar_idx, replacement_id) do
     {tag, flags, ty_id, left, right} = Map.fetch!(nodes, body_id)
     ld = bsr(flags, 3)
@@ -556,6 +882,10 @@ defmodule Astraea.Arena do
   Computes the full beta-eta normal form of `term_id` in the pure Elixir Reference Arena.
   """
   @spec beta_eta_norm(t(), term_id()) :: {t(), term_id()}
+  def beta_eta_norm(%__MODULE__{native: ref} = arena, term_id) when not is_nil(ref) do
+    {arena, Native.nif_arena_beta_eta_norm(ref, term_id)}
+  end
+
   def beta_eta_norm(%__MODULE__{norm_memo: nm, nodes: nodes} = arena, term_id) do
     case nm do
       %{^term_id => norm_id} ->
@@ -735,16 +1065,27 @@ defmodule Astraea.Arena do
 
   @doc "Checks if term_id is a boolean constant matching name (e.g. \"$true\" or \"$false\")."
   @spec truth_const?(t(), term_id(), String.t()) :: boolean()
-  def truth_const?(%__MODULE__{nodes: nodes, symbol_names: names}, term_id, name) do
+  def truth_const?(%__MODULE__{native: nil, nodes: nodes, symbol_names: names}, term_id, name) do
     case Map.fetch!(nodes, term_id) do
       {@tag_const, _, _, sym, _} -> Map.get(names, sym) == name
       _ -> false
     end
   end
 
+  def truth_const?(%__MODULE__{native: ref} = arena, term_id, name) do
+    case Native.nif_arena_get_node(ref, term_id) do
+      {@tag_const, _, _, sym, _} -> symbol_name(arena, sym) == name
+      _ -> false
+    end
+  end
+
   @spec occurs_bvar?(t(), term_id(), non_neg_integer()) :: boolean()
-  def occurs_bvar?(%__MODULE__{nodes: nodes}, term_id, target_idx) do
+  def occurs_bvar?(%__MODULE__{native: nil, nodes: nodes}, term_id, target_idx) do
     do_occurs_bvar?(nodes, term_id, target_idx)
+  end
+
+  def occurs_bvar?(%__MODULE__{native: ref}, term_id, target_idx) do
+    Native.nif_arena_occurs_bvar(ref, term_id, target_idx)
   end
 
   defp do_occurs_bvar?(nodes, term_id, target_idx) do
@@ -798,8 +1139,12 @@ defmodule Astraea.Arena do
   Returns the set of free variables `{fvar_id, ty_id}` occurring in `term_id`.
   """
   @spec free_vars(t(), term_id()) :: MapSet.t({non_neg_integer(), type_id()})
-  def free_vars(%__MODULE__{nodes: nodes}, term_id) do
+  def free_vars(%__MODULE__{native: nil, nodes: nodes}, term_id) do
     collect_fvars(nodes, term_id, MapSet.new())
+  end
+
+  def free_vars(%__MODULE__{native: ref}, term_id) do
+    ref |> Native.nif_arena_free_vars(term_id) |> MapSet.new()
   end
 
   defp collect_fvars(nodes, term_id, acc) do
@@ -833,6 +1178,10 @@ defmodule Astraea.Arena do
   using the cached KBO metadata.
   """
   @spec fvar_ids(t(), term_id()) :: [non_neg_integer()]
+  def fvar_ids(%__MODULE__{native: ref}, term_id) when not is_nil(ref) do
+    Native.nif_arena_fvar_ids(ref, term_id)
+  end
+
   def fvar_ids(%__MODULE__{} = arena, term_id) do
     {_w, vars} = term_weight_and_vars(arena, term_id)
     Map.keys(vars)
@@ -845,6 +1194,10 @@ defmodule Astraea.Arena do
   @spec subst_fvar(t(), term_id(), subst()) :: {t(), term_id()}
   def subst_fvar(%__MODULE__{} = arena, term_id, subst) when map_size(subst) == 0,
     do: {arena, term_id}
+
+  def subst_fvar(%__MODULE__{native: ref} = arena, term_id, subst) when not is_nil(ref) do
+    {arena, Native.nif_arena_subst_fvar(ref, term_id, subst)}
+  end
 
   def subst_fvar(%__MODULE__{nodes: nodes} = arena, term_id, subst) do
     {_tag, flags, _ty_id, _left, _right} = Map.fetch!(nodes, term_id)
@@ -1042,6 +1395,10 @@ defmodule Astraea.Arena do
   @spec occurs_fvar?(t(), term_id(), non_neg_integer(), subst()) :: boolean()
   def occurs_fvar?(arena, term_id, target_fvar, subst \\ %{})
 
+  def occurs_fvar?(%__MODULE__{native: ref}, term_id, target_fvar, subst) when not is_nil(ref) do
+    Native.nif_arena_occurs_fvar(ref, term_id, target_fvar, subst)
+  end
+
   def occurs_fvar?(%__MODULE__{} = arena, term_id, target_fvar, subst)
       when map_size(subst) == 0 do
     {_w, vars} = term_weight_and_vars(arena, term_id)
@@ -1090,7 +1447,13 @@ defmodule Astraea.Arena do
   binding only free variables in `pat_id` without modifying `target_id`.
   """
   @spec match_pattern(t(), term_id(), term_id(), subst()) :: {:ok, subst()} | :error
-  def match_pattern(%__MODULE__{nodes: nodes}, pat_id, target_id, subst \\ %{}) do
+  def match_pattern(arena, pat_id, target_id, subst \\ %{})
+
+  def match_pattern(%__MODULE__{native: ref}, pat_id, target_id, subst) when not is_nil(ref) do
+    Native.nif_arena_match_pattern(ref, pat_id, target_id, subst)
+  end
+
+  def match_pattern(%__MODULE__{nodes: nodes}, pat_id, target_id, subst) do
     do_match_pattern(nodes, pat_id, target_id, subst, @match_eq_flip_depth)
   end
 
@@ -1229,7 +1592,13 @@ defmodule Astraea.Arena do
   with `i >= depth`. Closed lambda/forall terms return `false` at `depth = 0`.
   """
   @spec has_loose_bvar?(t(), term_id(), non_neg_integer()) :: boolean()
-  def has_loose_bvar?(%__MODULE__{nodes: nodes}, term_id, depth \\ 0) do
+  def has_loose_bvar?(arena, term_id, depth \\ 0)
+
+  def has_loose_bvar?(%__MODULE__{native: ref}, term_id, depth) when not is_nil(ref) do
+    Native.nif_arena_has_loose_bvar(ref, term_id, depth)
+  end
+
+  def has_loose_bvar?(%__MODULE__{nodes: nodes}, term_id, depth) do
     {_tag, flags, _ty, _left, _right} = Map.fetch!(nodes, term_id)
     has_loose_bvar_from_flags?(nodes, term_id, flags, depth)
   end
@@ -1619,6 +1988,9 @@ defmodule Astraea.Arena do
   exceeds `limit`. Stops after `limit` nodes, so it is cheap on huge shared terms.
   """
   @spec tree_size_exceeds?(t(), term_id(), non_neg_integer()) :: boolean()
+  def tree_size_exceeds?(%__MODULE__{native: ref}, term_id, limit) when not is_nil(ref),
+    do: Native.nif_arena_tree_size_exceeds(ref, term_id, limit)
+
   def tree_size_exceeds?(%__MODULE__{nodes: nodes}, term_id, limit),
     do: count_nodes(nodes, [term_id], limit + 1) == 0
 
@@ -1645,6 +2017,10 @@ defmodule Astraea.Arena do
   """
   @spec term_weight_and_vars(t(), term_id()) ::
           {pos_integer(), %{non_neg_integer() => pos_integer()}}
+  def term_weight_and_vars(%__MODULE__{native: ref}, term_id) when not is_nil(ref) do
+    Native.nif_arena_term_weight_and_vars(ref, term_id)
+  end
+
   def term_weight_and_vars(%__MODULE__{kbo_meta: meta} = arena, term_id) do
     case meta do
       %{^term_id => wv} -> wv
@@ -1766,6 +2142,10 @@ defmodule Astraea.Arena do
   @spec kbo_compare(t(), term_id(), term_id()) :: :gt | :lt | :eq | :inc
   def kbo_compare(%__MODULE__{}, term_id, term_id), do: :eq
 
+  def kbo_compare(%__MODULE__{native: ref}, s_id, t_id) when not is_nil(ref) do
+    Native.nif_arena_kbo_compare(ref, s_id, t_id)
+  end
+
   def kbo_compare(%__MODULE__{} = arena, s_id, t_id) do
     {ws, vs} = term_weight_and_vars(arena, s_id)
     {wt, vt} = term_weight_and_vars(arena, t_id)
@@ -1848,6 +2228,10 @@ defmodule Astraea.Arena do
   subsumption filtering (Schulz 2013).
   """
   @spec feature_vector(t(), term_id()) :: [non_neg_integer()]
+  def feature_vector(%__MODULE__{native: ref}, term_id) when not is_nil(ref) do
+    Native.nif_arena_feature_vector(ref, term_id)
+  end
+
   def feature_vector(%__MODULE__{nodes: nodes}, term_id) do
     {depth, acc} = walk_fv(nodes, term_id, @zero_fv)
     Tuple.to_list(put_elem(acc, 1, depth))
@@ -1954,7 +2338,7 @@ defmodule Astraea.Arena do
 
     case tag do
       @tag_const ->
-        name = Map.fetch!(arena.symbol_names, left)
+        name = symbol_name(arena, left)
         {<<@tag_const::8, ty_bytes::binary, byte_size(name)::16-big, name::binary>>, memo}
 
       @tag_bvar ->
@@ -1987,7 +2371,7 @@ defmodule Astraea.Arena do
   end
 
   defp canonical_type_bytes(%__MODULE__{} = arena, ty_id) do
-    case Map.fetch!(arena.type_table, ty_id) do
+    case type_def(arena, ty_id) do
       :o ->
         <<0>>
 
@@ -2007,6 +2391,11 @@ defmodule Astraea.Arena do
   (`12 * N` bytes) suitable for zero-copy Rustler NIF inspection.
   """
   @spec to_flat_binary(t()) :: binary()
+  def to_flat_binary(%__MODULE__{native: ref}) when not is_nil(ref) do
+    {nodes_bin, _types, _syms} = Native.nif_arena_to_elixir(ref)
+    nodes_bin
+  end
+
   def to_flat_binary(%__MODULE__{} = arena) do
     count = map_size(arena.nodes)
 

@@ -72,6 +72,151 @@ defmodule Astraea.Native do
   def nif_fp_table_query(_table_ref, _limit, _mode, _queries_bin),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  # ---------------------------------------------------------------------------
+  # Worker-private NativeArena resource (`ResourceArc<Mutex<NativeArena>>`)
+  # ---------------------------------------------------------------------------
+
+  def nif_arena_from_elixir(_nodes_bin, _types, _symbols),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_to_elixir(_arena_ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_node_count(_arena_ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_sync_meta(_arena_ref, _known_types, _known_syms),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_get_node(_arena_ref, _id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_intern_type(_arena_ref, _ty_term),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_type_def(_arena_ref, _ty_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_intern_symbol(_arena_ref, _name),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_symbol_name(_arena_ref, _sym_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_intern_node(_arena_ref, _tag, _flags, _ty_id, _left, _right),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_lookup_const(_arena_ref, _name, _ty_term),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_const(_arena_ref, _name, _ty_term),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_bvar(_arena_ref, _idx, _ty_term),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_fvar(_arena_ref, _var_id, _ty_term),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_app(_arena_ref, _fun_id, _arg_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_lam(_arena_ref, _var_ty_term, _body_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_eq(_arena_ref, _lhs_id, _rhs_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_not(_arena_ref, _arg_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_or(_arena_ref, _lhs_id, _rhs_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_forall(_arena_ref, _var_ty_term, _body_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_mk_comb(_arena_ref, _comb_id, _ty_term),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_shift(_arena_ref, _term_id, _delta, _cutoff),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_subst_bvar(_arena_ref, _body_id, _bvar_idx, _rep_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_beta_eta_norm(_arena_ref, _term_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_occurs_bvar(_arena_ref, _term_id, _target_idx),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_has_loose_bvar(_arena_ref, _term_id, _depth),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_free_vars(_arena_ref, _term_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_fvar_ids(_arena_ref, _term_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_occurs_fvar(_arena_ref, _term_id, _target_fvar, _subst),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_subst_fvar(_arena_ref, _term_id, _subst),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_subst_idempotent(_arena_ref, _subst),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_match_pattern(_arena_ref, _pat_id, _target_id, _subst),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_match_exact(_arena_ref, _pat_id, _target_id, _subst),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_term_weight_and_vars(_arena_ref, _term_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_kbo_compare(_arena_ref, _s_id, _t_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_tree_size_exceeds(_arena_ref, _term_id, _limit),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_feature_vector(_arena_ref, _term_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_clause_fv(_arena_ref, _lits),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_count_symbols(_arena_ref, _term_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_redex_positions(_arena_ref, _term_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_fingerprint(_arena_ref, _term_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_rename_loose(_arena_ref, _term_id, _renaming),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_fo_unify(_arena_ref, _pairs),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_subsumes(_arena_ref, _c_lits, _d_lits),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_replace_subterm(_arena_ref, _term_id, _from_id, _to_id),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_atom_subterms_and_flex(_arena_ref, _atom_id, _green?, _paramod_flex?, _with_fp?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_canonical_clause_sig(_arena_ref, _lits),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @doc """
   Packs a list of 16-lane feature vectors into a contiguous 64-byte-per-vector
   big-endian binary for `nif_fv_subsumes_batch/2`.

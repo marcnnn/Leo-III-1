@@ -34,7 +34,7 @@ defmodule Astraea.Calculus.ArgCong do
           {@tag_eq, _, _, lhs, rhs} ->
             lhs_ty = Arena.type_of(arena, lhs)
 
-            case Map.get(arena.type_table, lhs_ty) do
+            case Arena.type_def(arena, lhs_ty) do
               {:arrow, dom_ty, _codom_ty} ->
                 # Only apply if not already an applied congruence variable of the same shape
                 [{eq_id, lhs, rhs, dom_ty}]

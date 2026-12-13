@@ -525,6 +525,7 @@ defmodule Astraea.Prover do
   def prove_clauses(%Arena{} = arena, input_clauses, opts \\ []) do
     {arena, _} = Arena.mk_const(arena, "$true", :o)
     {arena, _} = Arena.mk_const(arena, "$false", :o)
+    arena = if Keyword.get(opts, :native_arena, true), do: Arena.to_native(arena), else: arena
 
     timeout_ms = Keyword.get(opts, :timeout_ms, 2_500)
     deadline = System.monotonic_time(:millisecond) + timeout_ms
@@ -1271,7 +1272,7 @@ defmodule Astraea.Prover do
   # contain interpreted symbols (search introduces none), so others skip it. A
   # clause evaluated to true is dropped; one evaluated to empty ends the search.
   defp arithmetic?(%Arena{} = arena) do
-    Enum.any?(["$int", "$rat", "$real"], &Map.has_key?(arena.types, {:base, &1}))
+    Enum.any?(["$int", "$rat", "$real"], &Arena.has_base_type?(arena, &1))
   end
 
   defp arith_simplify(%__MODULE__{arith: false} = state, item), do: {state, item}
@@ -1610,8 +1611,10 @@ defmodule Astraea.Prover do
           end)
 
         all_steps = extract_proof_dag(state.steps, final_empty_id)
+        arena = Arena.sync_meta(state.arena)
+        state = %{state | arena: arena}
 
-        case ProofChecker.derive_steps(state.arena, all_steps) do
+        case ProofChecker.derive_steps(arena, all_steps) do
           {:ok, _arena, derived} ->
             case Map.get(derived, final_empty_id) do
               empty_clause
@@ -1913,7 +1916,7 @@ defmodule Astraea.Prover do
           apply_subst_if_needed(state, rule_parent, redex.subst, eq_atom)
 
         {pol, atom} = lit = redex.lit
-        {arena, replaced} = ProofChecker.replace_subterm(state.arena, atom, redex.from, redex.to)
+        {arena, replaced} = replace_subterm(state.arena, atom, redex.from, redex.to)
         {arena, new_atom} = Arena.beta_eta_norm(arena, replaced)
         lits = item.lits |> MapSet.delete(lit) |> MapSet.put({pol, new_atom})
         state = %{state | arena: arena, rewrites: state.rewrites + 1}
@@ -2914,7 +2917,7 @@ defmodule Astraea.Prover do
             {@tag_app, _, _, fun_id, arg_id} ->
               case Arena.get_node(state.arena, fun_id) do
                 {@tag_fvar, _, f_ty, fvar_id, _} ->
-                  case Map.get(state.arena.type_table, f_ty) do
+                  case Arena.type_def(state.arena, f_ty) do
                     {:arrow, dom_ty, 0} ->
                       if Arena.occurs_fvar?(state.arena, arg_id, fvar_id) do
                         []
@@ -3410,7 +3413,7 @@ defmodule Astraea.Prover do
           do: {arena, target_atom},
           else: Arena.subst_fvar(arena, target_atom, target_rel)
 
-      {arena, rep_raw} = ProofChecker.replace_subterm(arena, target_atom_inst, from_inst, to_inst)
+      {arena, rep_raw} = replace_subterm(arena, target_atom_inst, from_inst, to_inst)
       {arena, rewritten_atom} = Arena.beta_eta_norm(arena, rep_raw)
 
       if rewritten_atom == target_atom_inst do
@@ -3670,7 +3673,7 @@ defmodule Astraea.Prover do
                   {st, tgt_pair} =
                     rewrite_constraint_side(st, taut, eq, s, t, pol, tgt_pair, depth, guards)
 
-                  {arena, sub_rep} = ProofChecker.replace_subterm(st.arena, sub_cur, s, t)
+                  {arena, sub_rep} = replace_subterm(st.arena, sub_cur, s, t)
                   {arena, sub_next} = Arena.beta_eta_norm(arena, sub_rep)
                   {%{st | arena: arena}, eq_pair, tgt_pair, sub_next}
                 end
@@ -3683,7 +3686,7 @@ defmodule Astraea.Prover do
                    if(side == :lhs, do: {lhs_after, rhs_after}, else: {rhs_after, lhs_after}),
                  true <- from_after == subterm_cur do
               {arena, rep_raw} =
-                ProofChecker.replace_subterm(st.arena, tgt_atom_cur, from_after, to_after)
+                replace_subterm(st.arena, tgt_atom_cur, from_after, to_after)
 
               {arena, rewritten_atom} = Arena.beta_eta_norm(arena, rep_raw)
               st = %{st | arena: arena}
@@ -3827,6 +3830,20 @@ defmodule Astraea.Prover do
   # Single-pass closed subterm collection + flex target counting + optional fingerprints.
   # With `green?: true` collects only green subterms (lambda-superposition): no partial
   # applications, nothing below a binder or inside the arguments of a variable head.
+  defp replace_subterm(%Arena{native: ref} = arena, term_id, from_id, to_id)
+       when not is_nil(ref) do
+    {arena, Astraea.Native.nif_arena_replace_subterm(ref, term_id, from_id, to_id)}
+  end
+
+  defp replace_subterm(arena, term_id, from_id, to_id) do
+    ProofChecker.replace_subterm(arena, term_id, from_id, to_id)
+  end
+
+  defp atom_subterms_and_flex(%Arena{native: ref}, atom_id, green?, paramod_flex?, fp?)
+       when not is_nil(ref) do
+    Astraea.Native.nif_arena_atom_subterms_and_flex(ref, atom_id, green?, paramod_flex?, fp?)
+  end
+
   defp atom_subterms_and_flex(%Arena{} = arena, atom_id, false = _green?, paramod_flex?, fp?) do
     check_loose? = Arena.has_loose_bvar?(arena, atom_id, 0)
 
@@ -4046,7 +4063,7 @@ defmodule Astraea.Prover do
     case op do
       :builtin ->
         fvar = st.next_fvar_id
-        st = %{st | next_fvar_id: fvar + 1}
+        st = %{st | next_fvar_id: fvar + 1, arena: Arena.sync_meta(st.arena)}
 
         case ProofChecker.choice_instance(st.arena, pred, fvar) do
           {:ok, arena, clause} ->
@@ -4261,7 +4278,7 @@ defmodule Astraea.Prover do
   end
 
   defp rewrite_constraint_side(st, taut, eq, s, t, pol, {clause, atom}, depth, guards) do
-    {arena, replaced} = ProofChecker.replace_subterm(st.arena, atom, s, t)
+    {arena, replaced} = replace_subterm(st.arena, atom, s, t)
     {arena, new_atom} = Arena.beta_eta_norm(arena, replaced)
     st = %{st | arena: arena}
 
@@ -4382,7 +4399,7 @@ defmodule Astraea.Prover do
         step = {:cnf, st.next_step_id, taut.id, {case_pol, phi}, :lift_bool}
         {st, lifted} = add_aux_step(%{st | arena: arena}, step, lifted_lits, 0)
 
-        {arena, replaced} = ProofChecker.replace_subterm(st.arena, atom, phi, truth_const)
+        {arena, replaced} = replace_subterm(st.arena, atom, phi, truth_const)
         {arena, new_atom} = Arena.beta_eta_norm(arena, replaced)
 
         lits =
@@ -4654,6 +4671,7 @@ defmodule Astraea.Prover do
     {_, _, _, zi_id, _} = Arena.get_node(state.arena, Enum.at(zs, info.index))
 
     with {:ok, arena, parts} <- Injectivity.inverse_parts(state.arena, info, zs),
+         arena = Arena.sync_meta(arena),
          {:ok, arena, choice_clause} <- ProofChecker.choice_instance(arena, parts.pred, zi_id),
          {arena, fz_norm} = Arena.beta_eta_norm(arena, parts.fz),
          {arena, refl_eq} = Arena.mk_eq(arena, fz_norm, fz_norm),
@@ -4781,7 +4799,7 @@ defmodule Astraea.Prover do
     [{:pos, eq}] = MapSet.to_list(eq_item.lits)
     [{pol, atom} = lit] = MapSet.to_list(target.lits)
     {@tag_eq, _, _, l, r} = Arena.get_node(state.arena, eq)
-    {arena, replaced} = ProofChecker.replace_subterm(state.arena, atom, l, r)
+    {arena, replaced} = replace_subterm(state.arena, atom, l, r)
     {arena, new_atom} = Arena.beta_eta_norm(arena, replaced)
 
     if new_atom == atom do
@@ -5539,6 +5557,14 @@ defmodule Astraea.Prover do
   # (the converse may fail when literals tie on shape, which only misses duplicates).
   # Ground subterms (`@flag_has_fvar == 0`) have unique hash-consed IDs in `arena`,
   # so they short-circuit in O(1) without descending or running a second pass.
+  defp canonical_clause_sig(%Arena{native: ref}, %MapSet{map: lits_map})
+       when not is_nil(ref) do
+    case map_size(lits_map) do
+      0 -> []
+      _ -> Astraea.Native.nif_arena_canonical_clause_sig(ref, :maps.keys(lits_map))
+    end
+  end
+
   defp canonical_clause_sig(%Arena{} = arena, %MapSet{map: lits_map}) do
     case map_size(lits_map) do
       0 ->
@@ -5674,14 +5700,15 @@ defmodule Astraea.Prover do
 
   defp finalize_proof(%__MODULE__{} = state, empty_id) do
     proof_steps = extract_proof_dag(state.steps, empty_id)
+    elixir_arena = Arena.to_elixir(state.arena)
 
-    case ProofChecker.verify_refutation(state.arena, proof_steps) do
+    case ProofChecker.verify_refutation(elixir_arena, proof_steps) do
       :ok ->
         {:proved, proof_steps,
          state
          |> stats()
          |> Map.put(:proof_length, length(proof_steps))
-         |> Map.put(:arena, state.arena)
+         |> Map.put(:arena, elixir_arena)
          |> put_given_trace(state, proof_steps)}
 
       {:error, reason} ->
@@ -5775,7 +5802,7 @@ defmodule Astraea.Prover do
       active_clauses: length(state.active),
       passive_clauses: PassiveQueue.size(state.passive),
       total_steps: state.next_step_id - 1,
-      arena_nodes: map_size(state.arena.nodes),
+      arena_nodes: Arena.node_count(state.arena),
       discarded_clauses: state.discarded_clauses,
       guessed_clauses: if(state.guesses, do: map_size(state.guesses), else: 0),
       forward_subsumed: state.forward_subsumed,
@@ -5902,6 +5929,8 @@ defmodule Astraea.Prover do
   defp import_lemma(%__MODULE__{} = state, payload) do
     {:ok, arena, steps, root, next_step, next_fvar} =
       LemmaTransfer.import(state.arena, payload, state.next_step_id, state.next_fvar_id)
+
+    arena = Arena.sync_meta(arena)
 
     case ProofChecker.derive_steps(arena, steps) do
       {:ok, arena, derived} ->
@@ -6068,7 +6097,7 @@ defmodule Astraea.Prover do
 
     written =
       try do
-        External.write_clause_problem(prover, state.arena, clauses, ext_opts)
+        External.write_clause_problem(prover, Arena.to_elixir(state.arena), clauses, ext_opts)
       rescue
         e in ArgumentError -> {:error, Exception.message(e)}
       end
