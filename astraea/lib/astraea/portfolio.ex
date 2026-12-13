@@ -67,6 +67,7 @@ defmodule Astraea.Portfolio do
   @clausify_keys [
     :inline_bridges,
     :unfold,
+    :max_unfolded_size,
     :renaming,
     :renaming_threshold,
     :leibniz_eq,

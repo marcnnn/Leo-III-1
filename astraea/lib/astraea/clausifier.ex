@@ -152,10 +152,22 @@ defmodule Astraea.Clausifier do
 
     {arena, def_map, raw_axioms} = prepare_axioms(lowered, opts)
 
+    # 1b. Peel top-level conjecture implication chains `H1 => (H2 => ... => G)` into
+    # hypothesis axioms `H1..Hn` + actual conjecture `G` when true SInE (`:sine`) or
+    # explicit `:peel_conjecture` is active (`~(H => G) === H & ~G`). Legacy
+    # `sine_limit` strategies keep unpeeled conjectures so they never lose axioms
+    # on Megalodon/SEU problems (`SEU760^1`, `SEU761^1`).
+    peel? = Keyword.get(opts, :peel_conjecture, sine != nil)
+
+    {raw_axioms, conjectures} =
+      if peel?,
+        do: peel_conjecture_implications(arena, lowered.conjectures, def_map, raw_axioms),
+        else: {raw_axioms, lowered.conjectures}
+
     # With a premise model, all axioms are ranked once: the ranking replaces the
     # SInE order and gives every axiom a level for the prover's `:level` queue.
     ranking =
-      case {premise_model(opts), lowered.conjectures} do
+      case {premise_model(opts), conjectures} do
         {nil, _} -> nil
         {_, []} -> nil
         {model, conjs} -> premise_ranking(arena, raw_axioms, conjs, model)
@@ -172,7 +184,7 @@ defmodule Astraea.Clausifier do
           Sine.select(
             arena,
             raw_axioms,
-            lowered.conjectures,
+            conjectures,
             def_map,
             sine_config(sine, lowered, opts)
           )
@@ -181,13 +193,13 @@ defmodule Astraea.Clausifier do
           RelevanceFilter.select(
             arena,
             raw_axioms,
-            lowered.conjectures,
+            conjectures,
             def_map,
             relevance_filter
           )
 
-        is_integer(sine_limit) and length(raw_axioms) > sine_limit and lowered.conjectures != [] ->
-          sine_filter(arena, raw_axioms, lowered.conjectures, sine_limit, ranking)
+        is_integer(sine_limit) and length(raw_axioms) > sine_limit and conjectures != [] ->
+          sine_filter(arena, raw_axioms, conjectures, sine_limit, ranking)
 
         true ->
           raw_axioms
@@ -221,7 +233,8 @@ defmodule Astraea.Clausifier do
 
     {arena, prep_axioms, term_levels} =
       Enum.reduce(selected_axioms, {arena, [], %{}}, fn {name, role, term_id}, {ar, acc, lv} ->
-        {ar, norm_id} = preprocess_formula(ar, term_id, def_map, eqs)
+        active_defs = if role == "hypothesis", do: bridge_def_map, else: def_map
+        {ar, norm_id} = preprocess_formula(ar, term_id, active_defs, eqs)
 
         lv =
           case Map.fetch(axiom_levels, name) do
@@ -233,7 +246,7 @@ defmodule Astraea.Clausifier do
       end)
 
     {arena, prep_conjs} =
-      Enum.reduce(lowered.conjectures, {arena, []}, fn {_name, term_id}, {ar, acc} ->
+      Enum.reduce(conjectures, {arena, []}, fn {_name, term_id}, {ar, acc} ->
         {ar, norm_id} = preprocess_formula(ar, term_id, bridge_def_map, eqs)
         {ar, [norm_id | acc]}
       end)
@@ -490,23 +503,122 @@ defmodule Astraea.Clausifier do
   # ---------------------------------------------------------------------------
 
   defp extract_definitions(%Arena{} = arena, axioms) do
-    Enum.reduce(axioms, {arena, %{}, %{}}, fn {name, role, term_id}, {ar, def_map, names} ->
-      if role in ["definition", "axiom"] do
-        case match_definition(ar, term_id, role, []) do
-          {:ok, ar2, const_id, rhs_id} ->
-            if Map.has_key?(def_map, const_id) or const_occurs?(ar2, rhs_id, const_id) do
-              {ar2, def_map, names}
-            else
-              {ar2, Map.put(def_map, const_id, rhs_id), Map.put(names, const_id, name)}
-            end
+    {ar, raw_defs, raw_names} =
+      Enum.reduce(axioms, {arena, %{}, %{}}, fn {name, role, term_id}, {ar, def_map, names} ->
+        if role in ["definition", "axiom"] do
+          case match_definition(ar, term_id, role, []) do
+            {:ok, ar2, const_id, rhs_id} ->
+              if Map.has_key?(def_map, const_id) or const_occurs?(ar2, rhs_id, const_id) do
+                {ar2, def_map, names}
+              else
+                {ar2, Map.put(def_map, const_id, rhs_id), Map.put(names, const_id, name)}
+              end
 
-          :error ->
-            {ar, def_map, names}
+            :error ->
+              {ar, def_map, names}
+          end
+        else
+          {ar, def_map, names}
         end
-      else
-        {ar, def_map, names}
-      end
-    end)
+      end)
+
+    {acyclic_defs, acyclic_names} = drop_cyclic_definitions(ar, raw_defs, raw_names)
+    {ar, acyclic_defs, acyclic_names}
+  end
+
+  # Removes all definitions participating in mutual recursion cycles (`A -> B -> A`,
+  # e.g., `ord_less_nat <-> ord_less_eq_nat` in Sledgehammer ITP problems) via
+  # iterative leaf peeling so `inline_defs` always operates on a strict DAG.
+  defp drop_cyclic_definitions(_arena, def_map, def_names) when map_size(def_map) <= 1,
+    do: {def_map, def_names}
+
+  defp drop_cyclic_definitions(arena, def_map, def_names) do
+    def_keys = MapSet.new(Map.keys(def_map))
+
+    deps =
+      Map.new(def_map, fn {const_id, rhs_id} ->
+        {const_id, collect_def_refs(arena, rhs_id, def_keys, MapSet.new())}
+      end)
+
+    acyclic = peel_acyclic_defs(deps, MapSet.new())
+
+    if MapSet.size(acyclic) == map_size(def_map) do
+      {def_map, def_names}
+    else
+      {Map.filter(def_map, fn {k, _} -> MapSet.member?(acyclic, k) end),
+       Map.filter(def_names, fn {k, _} -> MapSet.member?(acyclic, k) end)}
+    end
+  end
+
+  defp peel_acyclic_defs(deps, resolved) do
+    ready =
+      for {k, d} <- deps,
+          not MapSet.member?(resolved, k),
+          MapSet.subset?(d, resolved),
+          do: k
+
+    case ready do
+      [] -> resolved
+      _ -> peel_acyclic_defs(deps, Enum.reduce(ready, resolved, &MapSet.put(&2, &1)))
+    end
+  end
+
+  defp collect_def_refs(arena, term_id, def_keys, acc) do
+    acc = if MapSet.member?(def_keys, term_id), do: MapSet.put(acc, term_id), else: acc
+
+    case Arena.get_node(arena, term_id) do
+      {tag, _, _, left, right} when tag in [@tag_app, @tag_eq, @tag_or] ->
+        collect_def_refs(arena, right, def_keys, collect_def_refs(arena, left, def_keys, acc))
+
+      {tag, _, _, _, body} when tag in [@tag_lam, @tag_forall] ->
+        collect_def_refs(arena, body, def_keys, acc)
+
+      {@tag_not, _, _, arg, _} ->
+        collect_def_refs(arena, arg, def_keys, acc)
+
+      _ ->
+        acc
+    end
+  end
+
+  defp peel_conjecture_implications(arena, conjectures, def_map, raw_axioms) do
+    {peeled_hyps, new_conjs} =
+      Enum.reduce(conjectures, {[], []}, fn {name, term_id}, {hyps, conjs} ->
+        {h_list, goal_id} = peel_imp_chain(arena, term_id, def_map, [])
+
+        named_hyps =
+          h_list
+          |> Enum.with_index(1)
+          |> Enum.map(fn {h_id, idx} -> {"#{name}_hyp_#{idx}", "hypothesis", h_id} end)
+
+        {named_hyps ++ hyps, [{name, goal_id} | conjs]}
+      end)
+
+    case peeled_hyps do
+      [] -> {raw_axioms, conjectures}
+      _ -> {raw_axioms ++ Enum.reverse(peeled_hyps), Enum.reverse(new_conjs)}
+    end
+  end
+
+  defp peel_imp_chain(arena, term_id, def_map, hyps) do
+    case Arena.get_node(arena, term_id) do
+      {@tag_or, _, _, left, right} ->
+        case {Arena.get_node(arena, left), Arena.get_node(arena, right)} do
+          {{@tag_not, _, _, h_id, _}, _} ->
+            expanded_h = Map.get(def_map, h_id, h_id)
+            peel_imp_chain(arena, right, def_map, [expanded_h | hyps])
+
+          {_, {@tag_not, _, _, h_id, _}} ->
+            expanded_h = Map.get(def_map, h_id, h_id)
+            peel_imp_chain(arena, left, def_map, [expanded_h | hyps])
+
+          _ ->
+            {Enum.reverse(hyps), term_id}
+        end
+
+      _ ->
+        {Enum.reverse(hyps), term_id}
+    end
   end
 
   # `c = ^[X1, ..., Xn]: b` as `! [X1, ..., Xn]: (c @ X1 @ ... @ Xn) = b`, so that the
@@ -542,27 +654,78 @@ defmodule Astraea.Clausifier do
   # term DAG can unfold to exponentially large trees (ITP228^1, NUM686^4), whose
   # clauses search would discard as too heavy anyway. Repeats until the remaining
   # definitions all fit, so problems without such definitions are unchanged.
-  defp bound_unfolding(%Arena{} = arena, def_map, def_names) do
+  defp bound_unfolding(%Arena{} = arena, def_map, def_names, max_size) do
+    {small_defs, small_names} = prune_large_defs(arena, def_map, def_names, max_size)
+    promote_beta_small_defs(arena, def_map, def_names, small_defs, small_names, max_size)
+  end
+
+  defp prune_large_defs(arena, def_map, def_names, max_size) do
     big =
       def_map
       |> Enum.map_reduce(%{}, fn {const_id, rhs_id}, memo ->
-        {size, memo} = unfolded_size(arena, rhs_id, def_map, @max_unfold_depth, memo)
+        {size, memo} = unfolded_size(arena, rhs_id, def_map, @max_unfold_depth, max_size, memo)
         {{const_id, size}, memo}
       end)
       |> elem(0)
-      |> Enum.filter(fn {_const_id, size} -> size > @max_unfolded_size end)
+      |> Enum.filter(fn {_const_id, size} -> size > max_size end)
       |> Enum.map(&elem(&1, 0))
 
     if big == [],
       do: {def_map, def_names},
-      else: bound_unfolding(arena, Map.drop(def_map, big), Map.drop(def_names, big))
+      else: prune_large_defs(arena, Map.drop(def_map, big), Map.drop(def_names, big), max_size)
+  end
+
+  # Re-checks pruned definitions after inlining already-accepted small definitions
+  # and beta-eta-normalizing (e.g. `n_is = is @ nat` where `is = ^A: ^X: ^Y: X = Y`
+  # drops the large `nat` argument and reduces to `^X: ^Y: X = Y` of size 5).
+  defp promote_beta_small_defs(arena, all_defs, all_names, small_defs, small_names, max_size) do
+    if map_size(small_defs) == 0 or map_size(small_defs) == map_size(all_defs) do
+      {arena, small_defs, small_names}
+    else
+      {arena, promoted_defs, promoted_names, changed?} =
+        Enum.reduce(all_defs, {arena, small_defs, small_names, false}, fn {c, rhs},
+                                                                          {ar, dm, dn, ch} ->
+          if Map.has_key?(dm, c) do
+            {ar, dm, dn, ch}
+          else
+            {ar, inlined} = inline_defs(ar, rhs, dm, 3)
+
+            if inlined == rhs do
+              {ar, dm, dn, ch}
+            else
+              {ar, norm} = Arena.beta_eta_norm(ar, inlined)
+              {size, _} = unfolded_size(ar, norm, dm, @max_unfold_depth, max_size, %{})
+
+              if size <= max_size do
+                {ar, Map.put(dm, c, norm), Map.put(dn, c, Map.fetch!(all_names, c)), true}
+              else
+                {ar, dm, dn, ch}
+              end
+            end
+          end
+        end)
+
+      if changed? do
+        promote_beta_small_defs(
+          arena,
+          all_defs,
+          all_names,
+          promoted_defs,
+          promoted_names,
+          max_size
+        )
+      else
+        {arena, promoted_defs, promoted_names}
+      end
+    end
   end
 
   # Tree size of `term_id` with `def_map` unfolded `depth` levels deep, saturating
-  # just above `@max_unfolded_size` (memoized on `{term_id, depth}`).
-  defp unfolded_size(_arena, _term_id, _def_map, depth, memo) when depth < 0, do: {1, memo}
+  # just above `max_size` (memoized on `{term_id, depth}`).
+  defp unfolded_size(_arena, _term_id, _def_map, depth, _max_size, memo) when depth < 0,
+    do: {1, memo}
 
-  defp unfolded_size(arena, term_id, def_map, depth, memo) do
+  defp unfolded_size(arena, term_id, def_map, depth, max_size, memo) do
     case memo do
       %{{^term_id, ^depth} => size} ->
         {size, memo}
@@ -571,22 +734,22 @@ defmodule Astraea.Clausifier do
         {size, memo} =
           case Map.fetch(def_map, term_id) do
             {:ok, rhs_id} ->
-              unfolded_size(arena, rhs_id, def_map, depth - 1, memo)
+              unfolded_size(arena, rhs_id, def_map, depth - 1, max_size, memo)
 
             :error ->
               case Arena.get_node(arena, term_id) do
                 {tag, _, _, left, right} when tag in [@tag_app, @tag_eq, @tag_or] ->
-                  {l, memo} = unfolded_size(arena, left, def_map, depth, memo)
-                  {r, memo} = unfolded_size(arena, right, def_map, depth, memo)
-                  {min(1 + l + r, @max_unfolded_size + 1), memo}
+                  {l, memo} = unfolded_size(arena, left, def_map, depth, max_size, memo)
+                  {r, memo} = unfolded_size(arena, right, def_map, depth, max_size, memo)
+                  {min(1 + l + r, max_size + 1), memo}
 
                 {tag, _, _, _, body} when tag in [@tag_lam, @tag_forall] ->
-                  {b, memo} = unfolded_size(arena, body, def_map, depth, memo)
-                  {min(1 + b, @max_unfolded_size + 1), memo}
+                  {b, memo} = unfolded_size(arena, body, def_map, depth, max_size, memo)
+                  {min(1 + b, max_size + 1), memo}
 
                 {@tag_not, _, _, arg, _} ->
-                  {a, memo} = unfolded_size(arena, arg, def_map, depth, memo)
-                  {min(1 + a, @max_unfolded_size + 1), memo}
+                  {a, memo} = unfolded_size(arena, arg, def_map, depth, max_size, memo)
+                  {min(1 + a, max_size + 1), memo}
 
                 _ ->
                   {1, memo}
@@ -1080,7 +1243,8 @@ defmodule Astraea.Clausifier do
 
     # 1. Extract constant definitions `c = rhs` and inline across axioms & conjectures
     {arena, all_defs, all_names} = extract_definitions(arena, lowered.axioms)
-    {def_map, def_names} = bound_unfolding(arena, all_defs, all_names)
+    max_unfold = Keyword.get(opts, :max_unfolded_size, @max_unfolded_size)
+    {arena, def_map, def_names} = bound_unfolding(arena, all_defs, all_names, max_unfold)
 
     # `unfold: :formulas` (E's `unroll_only_formulas`) inlines only the definitions
     # of `$o` constants and keeps lambda definitions such as `subset` as symbols.

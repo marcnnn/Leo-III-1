@@ -150,6 +150,61 @@ defmodule Astraea.ClausifierLeoTest do
       # Disjuncts share no free variables, so the Tseitin symbol must be 0-ary `$o`.
       assert thf =~ ~r/type, #{name}: \$o\)/
     end
+
+    test "mutual recursion between axiom equivalences is kept as axioms instead of cyclic unfolding" do
+      src = """
+      thf(lt_t, type, lt: $i > $i > $o).
+      thf(le_t, type, le: $i > $i > $o).
+      thf(a_t, type, a: $i). thf(b_t, type, b: $i).
+      thf(def_lt, axiom, ! [X: $i, Y: $i]: ((lt @ X @ Y) <=> ((le @ X @ Y) & (X != Y)))).
+      thf(def_le, axiom, ! [X: $i, Y: $i]: ((le @ X @ Y) <=> ((lt @ X @ Y) | (X = Y)))).
+      thf(fact, axiom, lt @ a @ b).
+      thf(conj, conjecture, lt @ a @ b).
+      """
+
+      {_arena, _clauses, info} = Clausifier.clausify_with_info(lower(src))
+      # Goal must remain a single unit literal `~ (lt @ a @ b)`, not corrupted by cyclic unfolding.
+      assert MapSet.size(info.goal_clauses) == 1
+      [goal] = MapSet.to_list(info.goal_clauses)
+      assert MapSet.size(goal) == 1
+    end
+
+    test "top-level conjecture implication chain peels hypotheses before SInE and goal tracking" do
+      src = """
+      thf(p_t, type, p: $o). thf(q_t, type, q: $o). thf(r_t, type, r: $o).
+      thf(h1_t, type, h1: $o). thf(h2_t, type, h2: $o).
+      thf(h1_def, definition, h1 = (p => q)).
+      thf(h2_def, definition, h2 = (q => r)).
+      thf(conj, conjecture, h1 => (h2 => (p => r))).
+      """
+
+      {_arena, clauses, info} =
+        Clausifier.clausify_with_info(lower(src), peel_conjecture: true)
+      # Only `~r` is the peeled goal clause; `h1`, `h2`, `p` are hypotheses.
+      assert MapSet.size(info.goal_clauses) == 1
+      assert length(clauses) == 4
+    end
+
+    test "max_unfolded_size keeps huge object defs opaque while promoting beta-small defs" do
+      src = """
+      thf(e_is_t, type, e_is: $i > $i > $i > $o).
+      thf(big_t, type, big: $i).
+      thf(n_is_t, type, n_is: $i > $i > $o).
+      thf(f_t, type, f: $i > $i > $i).
+      thf(a_t, type, a: $i). thf(b_t, type, b: $i).
+      thf(def_e_is, definition, e_is = (^ [T: $i, X: $i, Y: $i]: (X = Y))).
+      thf(def_big, definition, big = (f @ (f @ (f @ a @ a) @ (f @ a @ a)) @ (f @ (f @ a @ a) @ (f @ a @ a)))).
+      thf(def_n_is, definition, n_is = (e_is @ big)).
+      thf(conj, conjecture, n_is @ a @ a).
+      """
+
+      {arena, _clauses, info} =
+        Clausifier.clausify_with_info(lower(src), max_unfolded_size: 10)
+
+      [goal] = MapSet.to_list(info.goal_clauses)
+      # `n_is = e_is @ big` beta-reduces to `^X: ^Y: X = Y`, so the goal is `~(a = a)`.
+      assert Astraea.Tstp.clause_key(arena, goal) == "neg (a = a)"
+    end
   end
 
   describe "Andrews equality" do

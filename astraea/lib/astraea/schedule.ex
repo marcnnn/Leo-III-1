@@ -344,10 +344,29 @@ defmodule Astraea.Schedule do
   # The strategy list and slice unit when none is given: the fitted short sequence
   # for one core and a short limit, the two-phase quick-burst + deep schedule for
   # one core above `@short_limit_ms`, else `strategies/0` in slices of `@min_slice_ms`.
-  defp default_schedule(timeout_ms, 1, _axiom_count) when timeout_ms <= @short_limit_ms do
-    names = if timeout_ms < @short_split_ms, do: @short_two, else: @short_six
+  defp default_schedule(timeout_ms, 1, axiom_count) when timeout_ms <= @short_limit_ms do
     wide = Map.new(Portfolio.wide_strategies(18))
-    short = for name <- names, do: %{name: name, share: 1, opts: Map.fetch!(wide, name)}
+
+    short =
+      if timeout_ms < @short_split_ms do
+        for name <- @short_two, do: %{name: name, share: 1, opts: Map.fetch!(wide, name)}
+      else
+        if axiom_count > 60 do
+          goal_opts = Map.fetch!(wide, :goal_standard)
+
+          [
+            %{name: :sine_goal_med, share: 1, opts: sine_goal_med_opts(goal_opts)},
+            %{name: :sine_goal_av, share: 1, opts: sine_goal_av_opts(goal_opts)},
+            %{name: :inline_prim_subst, share: 1, opts: Map.fetch!(wide, :inline_prim_subst)},
+            %{name: :broad_deep_unify, share: 1, opts: Map.fetch!(wide, :broad_deep_unify)},
+            %{name: :tight_neg_select, share: 1, opts: Map.fetch!(wide, :tight_neg_select)},
+            %{name: :wide_sine_weight, share: 1, opts: Map.fetch!(wide, :wide_sine_weight)}
+          ]
+        else
+          for name <- @short_six, do: %{name: name, share: 1, opts: Map.fetch!(wide, name)}
+        end
+      end
+
     {short, max(div(timeout_ms, length(short)), 1)}
   end
 
@@ -355,7 +374,64 @@ defmodule Astraea.Schedule do
     {long_one_core_strategies(axiom_count), @min_slice_ms}
   end
 
-  defp default_schedule(_timeout_ms, _cores, _axiom_count), do: {strategies(), @min_slice_ms}
+  defp default_schedule(_timeout_ms, _cores, axiom_count) do
+    {multi_core_strategies(axiom_count), @min_slice_ms}
+  end
+
+  defp sine_goal_med_opts(goal_opts) do
+    Keyword.merge(goal_opts,
+      sine: "1.5;60;3",
+      max_unfolded_size: 60,
+      avatar: true,
+      pick_ratio: [goal: 4, score: 2, age: 1]
+    )
+  end
+
+  defp sine_goal_av_opts(goal_opts) do
+    Keyword.merge(goal_opts,
+      sine: "2.0;200;4",
+      unfold: :formulas,
+      avatar: true,
+      literal_selection: :neg_max,
+      renaming: true,
+      pick_ratio: [goal: 4, score: 2, age: 1]
+    )
+  end
+
+  defp multi_core_strategies(axiom_count) do
+    wide = Map.new(Portfolio.wide_strategies(18))
+    base_strategies = strategies()
+    goal_opts = Map.fetch!(wide, :goal_standard)
+
+    lead =
+      if axiom_count > 60 do
+        [
+          %{name: :sine_goal_av, share: 1, opts: sine_goal_av_opts(goal_opts)},
+          %{name: :sine_goal_med, share: 1, opts: sine_goal_med_opts(goal_opts)},
+          %{name: :goal_standard, share: 1, opts: goal_opts},
+          %{name: :broad_breadth, share: 1, opts: Map.fetch!(wide, :broad_breadth)},
+          %{name: :sine_tight_10, share: 1, opts: Keyword.put(goal_opts, :sine, "1.0;20;2")},
+          %{name: :tight_neg_select, share: 1, opts: Map.fetch!(wide, :tight_neg_select)},
+          %{name: :inline_prim_subst, share: 1, opts: Map.fetch!(wide, :inline_prim_subst)},
+          %{name: :complete_saturation, share: 1, opts: Map.fetch!(wide, :complete_saturation)}
+        ]
+      else
+        [
+          %{name: :tight_neg_select, share: 1, opts: Map.fetch!(wide, :tight_neg_select)},
+          %{name: :goal_standard, share: 1, opts: goal_opts},
+          %{name: :inline_prim_subst, share: 1, opts: Map.fetch!(wide, :inline_prim_subst)},
+          %{name: :broad_deep_unify, share: 1, opts: Map.fetch!(wide, :broad_deep_unify)},
+          %{name: :complete_saturation, share: 1, opts: Map.fetch!(wide, :complete_saturation)},
+          %{name: :eval_reflection, share: 1, opts: Map.fetch!(wide, :eval_reflection)},
+          %{name: :broad_breadth, share: 1, opts: Map.fetch!(wide, :broad_breadth)},
+          %{name: :induction, share: 1, opts: Map.fetch!(wide, :induction)}
+        ]
+      end
+
+    used = MapSet.new(Enum.map(lead, & &1.name))
+    tail = Enum.reject(base_strategies, &MapSet.member?(used, &1.name))
+    lead ++ tail
+  end
 
   defp long_one_core_strategies(axiom_count) do
     wide = Map.new(Portfolio.wide_strategies(18))
@@ -374,9 +450,14 @@ defmodule Astraea.Schedule do
             opts: Keyword.put(goal_opts, :sine, "1.0;20;2")
           },
           %{
-            name: :sine_med_15,
-            share: 0.15,
-            opts: Keyword.put(goal_opts, :sine, "1.5;60;3")
+            name: :sine_goal_med,
+            share: 0.50,
+            opts: sine_goal_med_opts(goal_opts)
+          },
+          %{
+            name: :sine_goal_av,
+            share: 0.30,
+            opts: sine_goal_av_opts(goal_opts)
           }
         ]
       else
@@ -385,13 +466,26 @@ defmodule Astraea.Schedule do
 
     phase1 =
       for {name, share} <- @long_one_core_phase1 do
-        %{name: name, share: share, opts: Map.fetch!(wide, name)}
+        adj_share =
+          cond do
+            large_theory? and name == :eval_reflection -> share - 0.10
+            large_theory? and name == :induction -> share - 0.10
+            not large_theory? and name == :tight_neg_select -> share + 0.40
+            true -> share
+          end
+
+        %{name: name, share: adj_share, opts: Map.fetch!(wide, name)}
       end
 
     phase2 =
       for {name, share} <- @long_one_core_phase2 do
         adj_share =
-          if large_theory? and name == :complete_saturation, do: share - 0.30, else: share
+          cond do
+            large_theory? and name == :complete_saturation -> share - 0.65
+            large_theory? and name == :fluid -> share - 0.10
+            not large_theory? and name == :goal_standard -> share - 0.40
+            true -> share
+          end
 
         %{Map.fetch!(by_name, name) | share: adj_share}
       end

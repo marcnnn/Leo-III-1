@@ -440,9 +440,24 @@ defmodule Astraea.Tstp do
       |> Enum.filter(fn {n, role, _t} ->
         role != "definition" and not MapSet.disjoint?(formula_syms[n], wanted)
       end)
+      |> Enum.sort_by(fn {n, role, _t} ->
+        {if(role == "conjecture", do: 0, else: 1),
+         -MapSet.size(MapSet.intersection(formula_syms[n], wanted))}
+      end)
       |> Enum.take(@max_origin_candidates)
 
-    clause_sets = clause_sets(lowered, candidates)
+    wanted_keys = MapSet.new(Map.values(leaf_keys))
+    leaf_sizes = MapSet.new(leaves, fn {_id, cl} -> MapSet.size(cl) end)
+
+    max_atom_nodes =
+      leaves
+      |> Enum.flat_map(fn {_id, cl} ->
+        Enum.map(cl, fn {_pol, atom} -> elem(Arena.term_weight_and_vars(arena, atom), 0) end)
+      end)
+      |> Enum.max(fn -> 64 end)
+      |> max(64)
+
+    clause_sets = clause_sets(lowered, candidates, wanted_keys, leaf_sizes, max_atom_nodes * 2)
 
     definitions =
       for {n, "definition", t} <- formulas, sym = defined_symbol(lowered.arena, t), into: %{} do
@@ -514,28 +529,80 @@ defmodule Astraea.Tstp do
 
   # Clause keys of each candidate formula, clausified together with the problem's
   # definitions (which the clausifier inlines) minus the definitions' own clauses.
-  defp clause_sets(lowered, candidates) do
+  # Stops early once every leaf key is matched or a 2 s time cap elapses so large
+  # definition-heavy problems (e.g. `NUM668^4`) never stall during TSTP rendering.
+  @origin_timeout_ms 2_000
+
+  defp clause_sets(lowered, candidates, wanted_keys, leaf_sizes, max_atom_nodes) do
     defs = Enum.filter(lowered.axioms, fn {_n, role, _t} -> role == "definition" end)
-    only = fn axioms, conjs, ib -> %{lowered | axioms: axioms, conjectures: conjs} |> keys(ib) end
-    base = only.(defs, [], false)
+    deadline = System.monotonic_time(:millisecond) + @origin_timeout_ms
 
-    Enum.map(candidates, fn
-      {n, "conjecture", t} ->
-        keys =
-          MapSet.union(only.(defs, [{n, t}], false), only.(defs, [{n, t}], true))
+    # Try default unfolding first, and also bounded unfolding (`max_unfolded_size: 60`)
+    # when definitions exist so proofs from bounded-unfold strategies match their exact
+    # conjecture/axiom leaves cleanly without rendering multi-megabyte unfolded defs.
+    unfold_modes = if defs == [], do: [nil], else: [60, nil]
 
-        {n, MapSet.difference(keys, base)}
+    only = fn axioms, conjs, ib, mus ->
+      %{lowered | axioms: axioms, conjectures: conjs}
+      |> keys(ib, mus, leaf_sizes, max_atom_nodes)
+    end
 
-      ax ->
-        {elem(ax, 0), MapSet.difference(only.(defs ++ [ax], [], false), base)}
-    end)
+    {sets, _rem} =
+      Enum.reduce_while(unfold_modes, {[], wanted_keys}, fn mus, {acc_sets, rem} ->
+        if MapSet.size(rem) == 0 or System.monotonic_time(:millisecond) >= deadline do
+          {:halt, {acc_sets, rem}}
+        else
+          base = only.(defs, [], false, mus)
+
+          {mode_sets, rem2} =
+            Enum.reduce_while(candidates, {acc_sets, rem}, fn cand, {acc, rem_k} ->
+              if MapSet.size(rem_k) == 0 or System.monotonic_time(:millisecond) >= deadline do
+                {:halt, {acc, rem_k}}
+              else
+                {n, ks} =
+                  case cand do
+                    {n, "conjecture", t} ->
+                      k =
+                        MapSet.union(
+                          only.(defs, [{n, t}], false, mus),
+                          only.(defs, [{n, t}], true, mus)
+                        )
+
+                      {n, MapSet.difference(k, base)}
+
+                    ax ->
+                      {elem(ax, 0), MapSet.difference(only.(defs ++ [ax], [], false, mus), base)}
+                  end
+
+                {:cont, {[{n, ks} | acc], MapSet.difference(rem_k, ks)}}
+              end
+            end)
+
+          {:cont, {mode_sets, rem2}}
+        end
+      end)
+
+    Enum.reverse(sets)
   end
 
-  defp keys(lowered, inline_bridges) do
-    {arena, clauses} =
-      Clausifier.clausify(lowered, sine_limit: nil, inline_bridges: inline_bridges)
+  defp keys(lowered, inline_bridges, max_unfolded_size, leaf_sizes, max_atom_nodes) do
+    opts = [sine_limit: nil, inline_bridges: inline_bridges]
 
-    MapSet.new(clauses, &clause_key(arena, &1, @masked))
+    opts =
+      if max_unfolded_size,
+        do: Keyword.put(opts, :max_unfolded_size, max_unfolded_size),
+        else: opts
+
+    {arena, clauses} = Clausifier.clausify(lowered, opts)
+
+    clauses
+    |> Enum.filter(fn cl ->
+      MapSet.member?(leaf_sizes, MapSet.size(cl)) and
+        Enum.all?(cl, fn {_pol, atom} ->
+          not Arena.tree_size_exceeds?(arena, atom, max_atom_nodes)
+        end)
+    end)
+    |> MapSet.new(&clause_key(arena, &1, @masked))
   end
 
   @doc """
