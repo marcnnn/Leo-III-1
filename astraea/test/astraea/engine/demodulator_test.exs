@@ -277,4 +277,38 @@ defmodule Astraea.Engine.DemodulatorTest do
     lam_positions = Demodulator.redex_positions(arena, dag_loose_lam)
     assert lam_positions == [dag_loose_lam, combine, f]
   end
+
+  test "5-bit loose_depth flags handle boundary and saturated de Bruijn indices (>= 30)" do
+    arena = Arena.new()
+    {arena, f} = Arena.mk_const(arena, "f", {:arrow, :i, :i})
+    {arena, bv29} = Arena.mk_bvar(arena, 29, :i)
+    {arena, bv30} = Arena.mk_bvar(arena, 30, :i)
+    {arena, bv35} = Arena.mk_bvar(arena, 35, :i)
+
+    # Exact boundary (index 29 -> loose_depth = 30)
+    assert Arena.has_loose_bvar?(arena, bv29, 29)
+    refute Arena.has_loose_bvar?(arena, bv29, 30)
+    assert Arena.occurs_bvar?(arena, bv29, 29)
+    refute Arena.occurs_bvar?(arena, bv29, 30)
+
+    # Saturated indices (>= 30 -> loose_depth = 31 -> exact DAG fallback)
+    for {bv, idx} <- [{bv30, 30}, {bv35, 35}] do
+      {ar, app} = Arena.mk_app(arena, f, bv)
+      {ar, lam} = Arena.mk_lam(ar, :i, app)
+
+      assert Arena.has_loose_bvar?(ar, app, idx)
+      refute Arena.has_loose_bvar?(ar, app, idx + 1)
+      assert Arena.has_loose_bvar?(ar, lam, idx - 1)
+      refute Arena.has_loose_bvar?(ar, lam, idx)
+
+      assert Arena.occurs_bvar?(ar, lam, idx - 1)
+      refute Arena.occurs_bvar?(ar, lam, idx)
+
+      # Wrap in `idx + 1` lambdas -> completely closed even though saturated flag sticks.
+      {ar, closed} = Enum.reduce(0..idx, {ar, app}, fn _, {a, cur} -> Arena.mk_lam(a, :i, cur) end)
+      refute Arena.has_loose_bvar?(ar, closed, 0)
+      assert closed in Demodulator.redex_positions(ar, closed)
+      assert {_, ^closed} = Arena.shift(ar, closed, 1, 0)
+    end
+  end
 end

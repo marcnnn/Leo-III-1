@@ -29,6 +29,8 @@ defmodule Astraea.Calculus.Terms do
 
   @flag_has_bvar 0x01
   @flag_has_fvar 0x02
+  # Must match `Astraea.Arena` (5-bit saturating loose_depth in flags bits 3..7).
+  @loose_depth_cap 31
 
   @typedoc "Rigid head: a symbol node (constant, Skolem, combinator, bound variable) or a connective."
   @type head ::
@@ -247,56 +249,98 @@ defmodule Astraea.Calculus.Terms do
   @spec rename_loose(Arena.t(), Arena.term_id(), %{non_neg_integer() => non_neg_integer()}) ::
           {:ok, Arena.t(), Arena.term_id()} | :error
   def rename_loose(%Arena{} = arena, term_id, renaming) do
-    {arena, renamed} = rename_loose!(arena, term_id, renaming, 0)
+    {arena, renamed, _memo} = rename_loose!(arena, term_id, renaming, 0, %{})
     {:ok, arena, renamed}
   catch
     :unbound_loose -> :error
   end
 
-  defp rename_loose!(arena, term_id, renaming, depth) do
+  defp rename_loose!(arena, term_id, renaming, depth, memo) do
     {tag, flags, ty, left, right} = Arena.get_node(arena, term_id)
+    ld = bsr(flags, 3)
 
-    if band(flags, @flag_has_bvar) == 0 do
-      {arena, term_id}
-    else
-      case tag do
-        @tag_bvar ->
-          if left < depth do
-            {arena, term_id}
-          else
-            case Map.fetch(renaming, left - depth) do
-              {:ok, new_idx} ->
-                if new_idx + depth == left do
-                  {arena, term_id}
-                else
-                  Arena.mk_bvar(arena, new_idx + depth, ty)
-                end
+    cond do
+      band(flags, @flag_has_bvar) == 0 ->
+        {arena, term_id, memo}
 
-              :error ->
-                throw(:unbound_loose)
-            end
+      ld < @loose_depth_cap and ld <= depth ->
+        {arena, term_id, memo}
+
+      tag == @tag_bvar ->
+        if left < depth do
+          {arena, term_id, memo}
+        else
+          case Map.fetch(renaming, left - depth) do
+            {:ok, new_idx} ->
+              if new_idx + depth == left do
+                {arena, term_id, memo}
+              else
+                {arena, bv} = Arena.mk_bvar(arena, new_idx + depth, ty)
+                {arena, bv, memo}
+              end
+
+            :error ->
+              throw(:unbound_loose)
           end
+        end
 
-        t when t in [@tag_app, @tag_eq, @tag_or] ->
-          {arena, l2} = rename_loose!(arena, left, renaming, depth)
-          {arena, r2} = rename_loose!(arena, right, renaming, depth)
-          if l2 == left and r2 == right, do: {arena, term_id}, else: rebuild2(arena, t, l2, r2)
+      true ->
+        key = {term_id, depth}
 
-        @tag_not ->
-          {arena, a2} = rename_loose!(arena, left, renaming, depth)
-          if a2 == left, do: {arena, term_id}, else: Arena.mk_not(arena, a2)
+        case memo do
+          %{^key => cached} ->
+            {arena, cached, memo}
 
-        @tag_lam ->
-          {arena, b2} = rename_loose!(arena, right, renaming, depth + 1)
-          if b2 == right, do: {arena, term_id}, else: Arena.mk_lam(arena, left, b2)
+          _ ->
+            {arena, out, memo} =
+              case tag do
+                t when t in [@tag_app, @tag_eq, @tag_or] ->
+                  {arena, l2, memo} = rename_loose!(arena, left, renaming, depth, memo)
+                  {arena, r2, memo} = rename_loose!(arena, right, renaming, depth, memo)
 
-        @tag_forall ->
-          {arena, b2} = rename_loose!(arena, right, renaming, depth + 1)
-          if b2 == right, do: {arena, term_id}, else: Arena.mk_forall(arena, left, b2)
+                  if l2 == left and r2 == right do
+                    {arena, term_id, memo}
+                  else
+                    {arena, rebuilt} = rebuild2(arena, t, l2, r2)
+                    {arena, rebuilt, memo}
+                  end
 
-        _ ->
-          {arena, term_id}
-      end
+                @tag_not ->
+                  {arena, a2, memo} = rename_loose!(arena, left, renaming, depth, memo)
+
+                  if a2 == left do
+                    {arena, term_id, memo}
+                  else
+                    {arena, rebuilt} = Arena.mk_not(arena, a2)
+                    {arena, rebuilt, memo}
+                  end
+
+                @tag_lam ->
+                  {arena, b2, memo} = rename_loose!(arena, right, renaming, depth + 1, memo)
+
+                  if b2 == right do
+                    {arena, term_id, memo}
+                  else
+                    {arena, rebuilt} = Arena.mk_lam(arena, left, b2)
+                    {arena, rebuilt, memo}
+                  end
+
+                @tag_forall ->
+                  {arena, b2, memo} = rename_loose!(arena, right, renaming, depth + 1, memo)
+
+                  if b2 == right do
+                    {arena, term_id, memo}
+                  else
+                    {arena, rebuilt} = Arena.mk_forall(arena, left, b2)
+                    {arena, rebuilt, memo}
+                  end
+
+                _ ->
+                  {arena, term_id, memo}
+              end
+
+            {arena, out, Map.put(memo, key, out)}
+        end
     end
   end
 

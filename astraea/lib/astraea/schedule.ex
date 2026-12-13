@@ -61,17 +61,24 @@ defmodule Astraea.Schedule do
   ]
 
   # Longer one-core runs (> `@short_limit_ms`) open with a quick burst of
-  # `@short_six` (share 0.25 each; ~15.7 s total at 60 s), followed by
+  # `@short_six` (Phase 1 shares sum to 1.50; ~15.9 s total at 60 s), followed by
   # model-finding saturation (`:complete_saturation`), deep runs of
   # `:goal_standard` and `:broad_breadth`, `:fluid`, and then the remaining
-  # `strategies/0` tail. Phase 1 + Phase 2 shares sum to 5.60 so all 10 slices
+  # `strategies/0` tail. Phase 1 + Phase 2 shares sum to 5.65 so all 10 slices
   # fit within a 60 s budget.
-  @long_one_core_quick_share 0.25
+  @long_one_core_phase1 [
+    {:inline_prim_subst, 0.25},
+    {:eval_reflection, 0.20},
+    {:broad_deep_unify, 0.25},
+    {:tight_neg_select, 0.35},
+    {:wide_sine_weight, 0.25},
+    {:induction, 0.20}
+  ]
   @long_one_core_phase2 [
-    {:complete_saturation, 0.7},
-    {:goal_standard, 1.8},
-    {:broad_breadth, 1.2},
-    {:fluid, 0.4}
+    {:complete_saturation, 1.05},
+    {:goal_standard, 1.55},
+    {:broad_breadth, 1.15},
+    {:fluid, 0.40}
   ]
 
   # Iteration limits of the deeper strategies after the first slice.
@@ -356,8 +363,8 @@ defmodule Astraea.Schedule do
     by_name = Map.new(base_strategies, &{&1.name, &1})
 
     phase1 =
-      for name <- @short_six do
-        %{name: name, share: @long_one_core_quick_share, opts: Map.fetch!(wide, name)}
+      for {name, share} <- @long_one_core_phase1 do
+        %{name: name, share: share, opts: Map.fetch!(wide, name)}
       end
 
     phase2 =

@@ -46,10 +46,22 @@ defmodule Astraea.Arena do
   # Entries in the `memoize/3` cache before it is dropped (about 60 bytes each)
   @max_memo_entries 250_000
 
-  # Node flag bits
+  # Node flag bits (u8):
+  #   bits 0..2: has_bvar (0x01), has_fvar (0x02), has_skolem (0x04)
+  #   bits 3..7: 5-bit saturating `loose_depth` (0..31), equal to
+  #              `max_loose_bvar + 1` (0 if closed, 1..30 exact, 31 saturated
+  #              >= 30 -> fall back to exact DAG traversal).
   @flag_has_bvar 0x01
   @flag_has_fvar 0x02
   @flag_has_skolem 0x04
+  @flag_low_mask 0x07
+  @loose_depth_mask 0xF8
+  @loose_depth_cap 31
+  @loose_depth_cap_shifted 248
+
+  # Maximum nested `@tag_eq` orientation flips in `match_pattern/4` (`2^8 = 256`
+  # orientations), preventing exponential backtracking on failing deep `=` terms.
+  @match_eq_flip_depth 8
 
   defstruct types: %{
               :o => @ty_o,
@@ -254,7 +266,8 @@ defmodule Astraea.Arena do
   @spec mk_bvar(t(), non_neg_integer(), term()) :: {t(), term_id()}
   def mk_bvar(%__MODULE__{} = arena, de_bruijn_idx, ty) when de_bruijn_idx >= 0 do
     {arena, ty_id} = intern_type(arena, ty)
-    intern_node(arena, @tag_bvar, @flag_has_bvar, ty_id, de_bruijn_idx, 0)
+    ld = if de_bruijn_idx < 30, do: de_bruijn_idx + 1, else: @loose_depth_cap
+    intern_node(arena, @tag_bvar, bor(@flag_has_bvar, bsl(ld, 3)), ty_id, de_bruijn_idx, 0)
   end
 
   @spec mk_fvar(t(), non_neg_integer(), term()) :: {t(), term_id()}
@@ -270,7 +283,7 @@ defmodule Astraea.Arena do
 
     case Map.fetch!(type_table, f_ty) do
       {:arrow, ^a_ty, ret_ty} ->
-        flags = bor(f_flags, a_flags)
+        flags = merge_flags(f_flags, a_flags)
         intern_node(arena, @tag_app, flags, ret_ty, fun_id, arg_id)
 
       other ->
@@ -284,7 +297,7 @@ defmodule Astraea.Arena do
     {arena, dom_id} = intern_type(arena, var_ty)
     {_, b_flags, cod_id, _, _} = Map.fetch!(nodes, body_id)
     {arena, arrow_id} = intern_type(arena, {:arrow, dom_id, cod_id})
-    intern_node(arena, @tag_lam, b_flags, arrow_id, dom_id, body_id)
+    intern_node(arena, @tag_lam, bind_flags(b_flags), arrow_id, dom_id, body_id)
   end
 
   @spec mk_eq(t(), term_id(), term_id()) :: {t(), term_id()}
@@ -296,7 +309,7 @@ defmodule Astraea.Arena do
       raise ArgumentError, "Equality type mismatch: #{l_ty} != #{r_ty}"
     end
 
-    intern_node(arena, @tag_eq, bor(l_flags, r_flags), @ty_o, lhs_id, rhs_id)
+    intern_node(arena, @tag_eq, merge_flags(l_flags, r_flags), @ty_o, lhs_id, rhs_id)
   end
 
   @spec mk_not(t(), term_id()) :: {t(), term_id()}
@@ -319,7 +332,7 @@ defmodule Astraea.Arena do
       raise ArgumentError, "Disjunction expects $o operands"
     end
 
-    intern_node(arena, @tag_or, bor(l_flags, r_flags), @ty_o, lhs_id, rhs_id)
+    intern_node(arena, @tag_or, merge_flags(l_flags, r_flags), @ty_o, lhs_id, rhs_id)
   end
 
   @spec mk_and(t(), term_id(), term_id()) :: {t(), term_id()}
@@ -350,7 +363,26 @@ defmodule Astraea.Arena do
       raise ArgumentError, "Forall body must have type $o"
     end
 
-    intern_node(arena, @tag_forall, b_flags, @ty_o, dom_id, body_id)
+    intern_node(arena, @tag_forall, bind_flags(b_flags), @ty_o, dom_id, body_id)
+  end
+
+  @compile {:inline, merge_flags: 2, bind_flags: 1}
+
+  defp merge_flags(f1, f2) do
+    l1 = band(f1, @loose_depth_mask)
+    l2 = band(f2, @loose_depth_mask)
+    loose = if l1 >= l2, do: l1, else: l2
+    bor(bor(band(f1, @flag_low_mask), band(f2, @flag_low_mask)), loose)
+  end
+
+  defp bind_flags(b_flags) do
+    b_loose = band(b_flags, @loose_depth_mask)
+
+    if b_loose == 0 or b_loose == @loose_depth_cap_shifted do
+      b_flags
+    else
+      b_flags - 8
+    end
   end
 
   @spec mk_exists(t(), term(), term_id()) :: {t(), term_id()}
@@ -392,8 +424,9 @@ defmodule Astraea.Arena do
 
   def shift(%__MODULE__{nodes: nodes, memo: memo} = arena, term_id, delta, cutoff) do
     {tag, flags, ty_id, left, right} = Map.fetch!(nodes, term_id)
+    ld = bsr(flags, 3)
 
-    if band(flags, @flag_has_bvar) == 0 do
+    if ld < @loose_depth_cap and ld <= cutoff do
       {arena, term_id}
     else
       key = {:shift, term_id, delta, cutoff}
@@ -456,8 +489,9 @@ defmodule Astraea.Arena do
   @spec subst_bvar(t(), term_id(), non_neg_integer(), term_id()) :: {t(), term_id()}
   def subst_bvar(%__MODULE__{nodes: nodes, memo: memo} = arena, body_id, bvar_idx, replacement_id) do
     {tag, flags, ty_id, left, right} = Map.fetch!(nodes, body_id)
+    ld = bsr(flags, 3)
 
-    if band(flags, @flag_has_bvar) == 0 do
+    if ld < @loose_depth_cap and ld <= bvar_idx do
       {arena, body_id}
     else
       key = {:subst_bvar, body_id, bvar_idx, replacement_id}
@@ -715,35 +749,44 @@ defmodule Astraea.Arena do
 
   defp do_occurs_bvar?(nodes, term_id, target_idx) do
     {tag, flags, _ty, left, right} = Map.fetch!(nodes, term_id)
+    ld = bsr(flags, 3)
 
-    if band(flags, @flag_has_bvar) == 0 do
-      false
-    else
-      case tag do
-        @tag_bvar ->
-          left == target_idx
+    cond do
+      ld < @loose_depth_cap and ld <= target_idx ->
+        false
 
-        @tag_app ->
-          do_occurs_bvar?(nodes, left, target_idx) or do_occurs_bvar?(nodes, right, target_idx)
+      ld < @loose_depth_cap and ld == target_idx + 1 ->
+        true
 
-        @tag_lam ->
-          do_occurs_bvar?(nodes, right, target_idx + 1)
+      band(flags, @flag_has_bvar) == 0 ->
+        false
 
-        @tag_forall ->
-          do_occurs_bvar?(nodes, right, target_idx + 1)
+      true ->
+        case tag do
+          @tag_bvar ->
+            left == target_idx
 
-        @tag_eq ->
-          do_occurs_bvar?(nodes, left, target_idx) or do_occurs_bvar?(nodes, right, target_idx)
+          @tag_app ->
+            do_occurs_bvar?(nodes, left, target_idx) or do_occurs_bvar?(nodes, right, target_idx)
 
-        @tag_or ->
-          do_occurs_bvar?(nodes, left, target_idx) or do_occurs_bvar?(nodes, right, target_idx)
+          @tag_lam ->
+            do_occurs_bvar?(nodes, right, target_idx + 1)
 
-        @tag_not ->
-          do_occurs_bvar?(nodes, left, target_idx)
+          @tag_forall ->
+            do_occurs_bvar?(nodes, right, target_idx + 1)
 
-        _ ->
-          false
-      end
+          @tag_eq ->
+            do_occurs_bvar?(nodes, left, target_idx) or do_occurs_bvar?(nodes, right, target_idx)
+
+          @tag_or ->
+            do_occurs_bvar?(nodes, left, target_idx) or do_occurs_bvar?(nodes, right, target_idx)
+
+          @tag_not ->
+            do_occurs_bvar?(nodes, left, target_idx)
+
+          _ ->
+            false
+        end
     end
   end
 
@@ -1048,10 +1091,10 @@ defmodule Astraea.Arena do
   """
   @spec match_pattern(t(), term_id(), term_id(), subst()) :: {:ok, subst()} | :error
   def match_pattern(%__MODULE__{nodes: nodes}, pat_id, target_id, subst \\ %{}) do
-    do_match_pattern(nodes, pat_id, target_id, subst)
+    do_match_pattern(nodes, pat_id, target_id, subst, @match_eq_flip_depth)
   end
 
-  defp do_match_pattern(nodes, pat_id, target_id, subst) do
+  defp do_match_pattern(nodes, pat_id, target_id, subst, eq_depth) do
     {tp, fp, ty_p, lp, rp} = Map.fetch!(nodes, pat_id)
 
     if band(fp, @flag_has_fvar) == 0 do
@@ -1064,7 +1107,7 @@ defmodule Astraea.Arena do
           :error
 
         tp == @tag_fvar ->
-          if band(ft, @flag_has_bvar) != 0 and do_has_loose_bvar?(nodes, target_id, 0) do
+          if has_loose_bvar_from_flags?(nodes, target_id, ft, 0) do
             :error
           else
             case subst do
@@ -1077,26 +1120,32 @@ defmodule Astraea.Arena do
         tp == tt ->
           case tp do
             @tag_not ->
-              do_match_pattern(nodes, lp, lt, subst)
+              do_match_pattern(nodes, lp, lt, subst, eq_depth)
 
             t when t in [@tag_lam, @tag_forall] ->
-              if lp == lt, do: do_match_pattern(nodes, rp, rt, subst), else: :error
+              if lp == lt, do: do_match_pattern(nodes, rp, rt, subst, eq_depth), else: :error
 
             @tag_eq ->
-              with {:ok, s1} <- do_match_pattern(nodes, lp, lt, subst),
-                   {:ok, s2} <- do_match_pattern(nodes, rp, rt, s1) do
+              with {:ok, s1} <- do_match_pattern(nodes, lp, lt, subst, eq_depth),
+                   {:ok, s2} <- do_match_pattern(nodes, rp, rt, s1, eq_depth) do
                 {:ok, s2}
               else
                 :error ->
-                  with {:ok, s1} <- do_match_pattern(nodes, lp, rt, subst),
-                       {:ok, s2} <- do_match_pattern(nodes, rp, lt, s1) do
-                    {:ok, s2}
+                  if lp == rp or lt == rt or eq_depth <= 0 do
+                    :error
+                  else
+                    next_depth = eq_depth - 1
+
+                    with {:ok, s1} <- do_match_pattern(nodes, lp, rt, subst, next_depth),
+                         {:ok, s2} <- do_match_pattern(nodes, rp, lt, s1, next_depth) do
+                      {:ok, s2}
+                    end
                   end
               end
 
             t when t in [@tag_app, @tag_or] ->
-              with {:ok, s1} <- do_match_pattern(nodes, lp, lt, subst) do
-                do_match_pattern(nodes, rp, rt, s1)
+              with {:ok, s1} <- do_match_pattern(nodes, lp, lt, subst, eq_depth) do
+                do_match_pattern(nodes, rp, rt, s1, eq_depth)
               end
 
             _ ->
@@ -1181,7 +1230,19 @@ defmodule Astraea.Arena do
   """
   @spec has_loose_bvar?(t(), term_id(), non_neg_integer()) :: boolean()
   def has_loose_bvar?(%__MODULE__{nodes: nodes}, term_id, depth \\ 0) do
-    do_has_loose_bvar?(nodes, term_id, depth)
+    {_tag, flags, _ty, _left, _right} = Map.fetch!(nodes, term_id)
+    has_loose_bvar_from_flags?(nodes, term_id, flags, depth)
+  end
+
+  @compile {:inline, has_loose_bvar_from_flags?: 4}
+  defp has_loose_bvar_from_flags?(nodes, term_id, flags, depth) do
+    ld = bsr(flags, 3)
+
+    cond do
+      ld == 0 -> false
+      ld < @loose_depth_cap -> ld > depth
+      true -> do_has_loose_bvar?(nodes, term_id, depth)
+    end
   end
 
   defp do_has_loose_bvar?(nodes, term_id, depth) do

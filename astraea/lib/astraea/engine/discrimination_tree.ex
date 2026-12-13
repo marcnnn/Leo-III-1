@@ -42,6 +42,13 @@ defmodule Astraea.Engine.DiscriminationTree do
   # Must agree with `Astraea.Arena`.
   @flag_has_fvar 0x02
 
+  # Maximum `retrieve/5` visits before falling back to linear subtree collection.
+  # Prevents O(2^d) blowup when nested `@tag_eq` terms match patterns with
+  # `{:var, ty}` under `@tag_eq`. Because callers verify candidates via
+  # `Arena.match_pattern/4`, returning a subtree superset is 100% sound and
+  # complete while capping worst-case retrieval latency.
+  @retrieve_budget 512
+
   # A trie node is `{seqs, children}`; `seqs` are the entries ending here.
   defstruct roots: %{}, entries: %{}, by_id: %{}, next: 0
 
@@ -113,8 +120,11 @@ defmodule Astraea.Engine.DiscriminationTree do
       :error ->
         []
 
-      {:ok, root} ->
-        case retrieve(arena, root, [target], []) do
+      {:ok, {_seqs, kids}} when map_size(kids) == 0 ->
+        []
+
+      {:ok, {_seqs, kids}} ->
+        case retrieve_root(arena, kids, target) do
           [] ->
             []
 
@@ -130,48 +140,156 @@ defmodule Astraea.Engine.DiscriminationTree do
     end
   end
 
-  defp retrieve(_arena, {seqs, _kids}, [], acc), do: seqs ++ acc
-  defp retrieve(_arena, {_seqs, kids}, _stack, acc) when map_size(kids) == 0, do: acc
-
-  defp retrieve(arena, {_seqs, kids}, [term | rest], acc) do
-    {tag, _flags, ty, left, right} = Arena.get_node(arena, term)
+  defp retrieve_root(arena, kids, target) do
+    {tag, _flags, ty, left, right} = Arena.get_node(arena, target)
 
     acc =
       case Map.fetch(kids, {:var, ty}) do
-        {:ok, child} -> retrieve(arena, child, rest, acc)
-        :error -> acc
+        {:ok, {seqs, _}} -> seqs
+        :error -> []
       end
 
     acc =
-      case Map.fetch(kids, {:id, term}) do
-        {:ok, child} -> retrieve(arena, child, rest, acc)
+      case Map.fetch(kids, {:id, target}) do
+        {:ok, {seqs, _}} -> seqs ++ acc
         :error -> acc
       end
 
     case tag do
       t when t in [@tag_app, @tag_or] ->
-        follow(arena, kids, {tag, ty}, [left, right | rest], acc)
+        follow_root(arena, kids, {tag, ty}, [left, right], acc)
 
       @tag_eq ->
-        acc = follow(arena, kids, {tag, ty}, [left, right | rest], acc)
-        if left == right, do: acc, else: follow(arena, kids, {tag, ty}, [right, left | rest], acc)
+        case Map.fetch(kids, {tag, ty}) do
+          {:ok, child} ->
+            case retrieve(arena, child, [left, right], acc, @retrieve_budget) do
+              {:ok, acc2, budget} ->
+                if left == right do
+                  acc2
+                else
+                  case retrieve(arena, child, [right, left], acc2, budget) do
+                    {:ok, acc3, _budget} -> acc3
+                    :exhausted -> collect_all_seqs(child, acc)
+                  end
+                end
+
+              :exhausted ->
+                collect_all_seqs(child, acc)
+            end
+
+          :error ->
+            acc
+        end
 
       @tag_not ->
-        follow(arena, kids, {tag, ty}, [left | rest], acc)
+        follow_root(arena, kids, {tag, ty}, [left], acc)
 
       t when t in [@tag_lam, @tag_forall] ->
-        follow(arena, kids, {tag, ty, left}, [right | rest], acc)
+        follow_root(arena, kids, {tag, ty, left}, [right], acc)
 
       _ ->
         acc
     end
   end
 
-  defp follow(arena, kids, key, stack, acc) do
+  defp follow_root(arena, kids, key, stack, acc) do
     case Map.fetch(kids, key) do
-      {:ok, child} -> retrieve(arena, child, stack, acc)
-      :error -> acc
+      {:ok, child} ->
+        case retrieve(arena, child, stack, acc, @retrieve_budget) do
+          {:ok, acc2, _budget} -> acc2
+          :exhausted -> collect_all_seqs(child, acc)
+        end
+
+      :error ->
+        acc
     end
+  end
+
+  defp retrieve(_arena, {seqs, _kids}, [], acc, budget), do: {:ok, seqs ++ acc, budget}
+  defp retrieve(_arena, {_seqs, kids}, _stack, acc, budget) when map_size(kids) == 0,
+    do: {:ok, acc, budget}
+
+  defp retrieve(_arena, _node, _stack, _acc, budget) when budget <= 0, do: :exhausted
+
+  defp retrieve(arena, {_seqs, kids}, [term | rest], acc, budget) do
+    budget = budget - 1
+    {tag, _flags, ty, left, right} = Arena.get_node(arena, term)
+
+    with {:ok, acc, budget} <- follow_leaf(arena, kids, {:var, ty}, rest, acc, budget),
+         {:ok, acc, budget} <- follow_leaf(arena, kids, {:id, term}, rest, acc, budget) do
+      case tag do
+        t when t in [@tag_app, @tag_or] ->
+          follow(arena, kids, {tag, ty}, [left, right | rest], acc, budget)
+
+        @tag_eq ->
+          case Map.fetch(kids, {tag, ty}) do
+            {:ok, child} ->
+              if budget <= 0 do
+                :exhausted
+              else
+                case retrieve(arena, child, [left, right | rest], acc, budget) do
+                  {:ok, acc2, budget2} ->
+                    cond do
+                      left == right -> {:ok, acc2, budget2}
+                      budget2 <= 0 -> :exhausted
+                      true -> retrieve(arena, child, [right, left | rest], acc2, budget2)
+                    end
+
+                  :exhausted ->
+                    :exhausted
+                end
+              end
+
+            :error ->
+              {:ok, acc, budget}
+          end
+
+        @tag_not ->
+          follow(arena, kids, {tag, ty}, [left | rest], acc, budget)
+
+        t when t in [@tag_lam, @tag_forall] ->
+          follow(arena, kids, {tag, ty, left}, [right | rest], acc, budget)
+
+        _ ->
+          {:ok, acc, budget}
+      end
+    end
+  end
+
+  # Follows `{:var, ty}` or `{:id, term}` edges. If a sub-walk exhausts budget
+  # inside this specific edge (e.g. a function head followed by nested `@tag_eq`
+  # arguments), collect only this child's subtree once and return budget `0` so
+  # any remaining sibling edge bubbles `:exhausted` up to `follow_root`.
+  defp follow_leaf(arena, kids, key, stack, acc, budget) do
+    case Map.fetch(kids, key) do
+      {:ok, child} ->
+        if budget <= 0 do
+          :exhausted
+        else
+          case retrieve(arena, child, stack, acc, budget) do
+            {:ok, _acc, _budget} = ok -> ok
+            :exhausted -> {:ok, collect_all_seqs(child, acc), 0}
+          end
+        end
+
+      :error ->
+        {:ok, acc, budget}
+    end
+  end
+
+  defp follow(arena, kids, key, stack, acc, budget) do
+    case Map.fetch(kids, key) do
+      {:ok, child} ->
+        if budget <= 0, do: :exhausted, else: retrieve(arena, child, stack, acc, budget)
+
+      :error ->
+        {:ok, acc, budget}
+    end
+  end
+
+  defp collect_all_seqs({seqs, kids}, acc) do
+    acc = if seqs == [], do: acc, else: seqs ++ acc
+    Enum.reduce(kids, acc, fn {_key, child}, a -> collect_all_seqs(child, a) end)
   end
 
   @doc "Drops the entries of the clauses in `ids`."

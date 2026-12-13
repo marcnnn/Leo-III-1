@@ -33,6 +33,8 @@ defmodule Astraea.Engine.Demodulator do
   @tag_forall 9
 
   @flag_has_bvar 0x01
+  # Must agree with `Astraea.Arena` (5-bit saturating loose_depth in flags bits 3..7).
+  @loose_depth_cap 31
 
   @doc """
   The rules of a positive unit equation clause item: maps with the clause `:id`,
@@ -225,8 +227,19 @@ defmodule Astraea.Engine.Demodulator do
 
         {loose?, memo} =
           if check_loose? and has_bvar? do
-            {max_idx, memo} = max_loose_bvar(nodes, term, memo)
-            {max_idx >= 0, memo}
+            ld = bsr(flags, 3)
+
+            cond do
+              ld == 0 ->
+                {false, memo}
+
+              ld < @loose_depth_cap ->
+                {true, memo}
+
+              true ->
+                {max_idx, memo} = max_loose_bvar(nodes, term, memo)
+                {max_idx >= 0, memo}
+            end
           else
             {false, memo}
           end

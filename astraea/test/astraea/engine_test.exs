@@ -368,6 +368,59 @@ defmodule Astraea.EngineTest do
     assert index.roots == %{}
   end
 
+  test "discrimination tree and match_pattern do not hang on deep nested equalities" do
+    arena = Arena.new()
+    {arena, p} = Arena.mk_const(arena, "p", :o)
+    {arena, q} = Arena.mk_const(arena, "q", :o)
+    {arena, r} = Arena.mk_const(arena, "r", :o)
+    {arena, x} = Arena.mk_fvar(arena, 1, :o)
+    {arena, y} = Arena.mk_fvar(arena, 2, :o)
+    {arena, f} = Arena.mk_const(arena, "f", {:arrow, :o, :o})
+
+    # Build depth-18 nested equations `(p = q) = ...` with distinct sides so
+    # naive 2^d `@tag_eq` flipping would visit >2^18 paths.
+    {arena, deep_tgt} =
+      Enum.reduce(1..18, {arena, p}, fn i, {ar, cur} ->
+        other = if rem(i, 2) == 0, do: p, else: q
+        Arena.mk_eq(ar, cur, other)
+      end)
+
+    {arena, deep_pat_match} =
+      Enum.reduce(1..18, {arena, x}, fn i, {ar, cur} ->
+        {ar, v} = Arena.mk_fvar(ar, 10 + i, :o)
+        Arena.mk_eq(ar, v, cur)
+      end)
+
+    {arena, deep_pat_fail} =
+      Enum.reduce(1..18, {arena, r}, fn i, {ar, cur} ->
+        {ar, v} = Arena.mk_fvar(ar, 100 + i, :o)
+        Arena.mk_eq(ar, cur, v)
+      end)
+
+    {arena, eq_xy} = Arena.mk_eq(arena, x, y)
+    {arena, f_deep_tgt} = Arena.mk_app(arena, f, deep_tgt)
+    {arena, f_eq_xy} = Arena.mk_app(arena, f, eq_xy)
+
+    index =
+      DiscriminationTree.new()
+      |> DiscriminationTree.put(arena, :rule, eq_xy, %{id: 1})
+      |> DiscriminationTree.put(arena, :rule, deep_pat_match, %{id: 2})
+      |> DiscriminationTree.put(arena, :rule, deep_pat_fail, %{id: 3})
+      |> DiscriminationTree.put(arena, :rule, f_eq_xy, %{id: 4})
+
+    t0 = System.monotonic_time(:millisecond)
+    found_eq = ids(index, arena, deep_tgt)
+    found_app = ids(index, arena, f_deep_tgt)
+    fail_res = Arena.match_pattern(arena, deep_pat_fail, deep_tgt)
+    dt = System.monotonic_time(:millisecond) - t0
+
+    assert dt < 500
+    assert 1 in found_eq
+    assert 2 in found_eq
+    assert 4 in found_app
+    assert fail_res == :error
+  end
+
   defp ids(index, arena, target),
     do: index |> DiscriminationTree.lookup(arena, :rule, target) |> Enum.map(& &1.id)
 
