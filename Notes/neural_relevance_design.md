@@ -134,6 +134,7 @@ The world-model row (predict the embedding of a clause from its parents) is the 
 Verdict on JEPA: a good fit for the objective, unproven for this task.
 - Cheapest test (hours, Mac or allegro CPU, no new data): add the formula-vs-clauses JEPA loss with SIGReg to `scripts/astraea_relevance_train.exs` as an auxiliary term next to InfoNCE. Compare coverage@k on the same held-out split and seeds, with and without the term, anonymous-only channel.
 - Then the same over all of TPTP FOF/THF as pre-training (combines with 3.4 step 1).
+- Training and test plan on allegro (CPU and GPU partitions, phases J1-J5): `Notes/jepa_relevance_allegro_plan.md`.
 - The transformer teacher waits for the Lean export and a GPU; it is the step that can use a pretrained model's knowledge, but only for libraries whose names or source text carry meaning.
 
 ## 4. Evaluation plan
