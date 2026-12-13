@@ -537,10 +537,10 @@ defmodule Astraea.Tstp do
     defs = Enum.filter(lowered.axioms, fn {_n, role, _t} -> role == "definition" end)
     deadline = System.monotonic_time(:millisecond) + @origin_timeout_ms
 
-    # Try default unfolding first, and also bounded unfolding (`max_unfolded_size: 60`)
-    # when definitions exist so proofs from bounded-unfold strategies match their exact
-    # conjecture/axiom leaves cleanly without rendering multi-megabyte unfolded defs.
-    unfold_modes = if defs == [], do: [nil], else: [60, nil]
+    # Try bounded unfolding (`max_unfolded_size: 60`), no unfolding (`unfold: :none`),
+    # and default unfolding so proofs from any strategy match their exact conjecture/axiom
+    # leaves cleanly without rendering multi-megabyte unfolded defs.
+    unfold_modes = if defs == [], do: [nil, :none], else: [60, :none, nil]
 
     only = fn axioms, conjs, ib, mus ->
       %{lowered | axioms: axioms, conjectures: conjs}
@@ -585,13 +585,15 @@ defmodule Astraea.Tstp do
     Enum.reverse(sets)
   end
 
-  defp keys(lowered, inline_bridges, max_unfolded_size, leaf_sizes, max_atom_nodes) do
+  defp keys(lowered, inline_bridges, unfold_mode, leaf_sizes, max_atom_nodes) do
     opts = [sine_limit: nil, inline_bridges: inline_bridges]
 
     opts =
-      if max_unfolded_size,
-        do: Keyword.put(opts, :max_unfolded_size, max_unfolded_size),
-        else: opts
+      case unfold_mode do
+        :none -> Keyword.put(opts, :unfold, :none)
+        n when is_integer(n) -> Keyword.put(opts, :max_unfolded_size, n)
+        nil -> opts
+      end
 
     {arena, clauses} = Clausifier.clausify(lowered, opts)
 

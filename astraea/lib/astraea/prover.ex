@@ -171,6 +171,7 @@ defmodule Astraea.Prover do
             constraint_resolution?: true,
             constraint_flex?: false,
             delayed_unification?: true,
+            ur_resolution?: false,
             delayed_inferences: 0,
             fluid_sup?: false,
             fluid_max: 8,
@@ -436,6 +437,8 @@ defmodule Astraea.Prover do
     :inline_bridges,
     :unfold,
     :max_unfolded_size,
+    :lift_lambdas,
+    :rename_shared,
     :renaming,
     :renaming_threshold,
     :leibniz_eq,
@@ -585,6 +588,7 @@ defmodule Astraea.Prover do
       backward_subsumption: Keyword.get(opts, :backward_subsumption, true),
       demodulation: Keyword.get(opts, :demodulation, true),
       csr?: Keyword.get(opts, :csr, true),
+      ur_resolution?: Keyword.get(opts, :ur_resolution, false),
       scoring_mode: Keyword.get(opts, :scoring_mode, :goal_directed),
       sine_filtered: Keyword.get(opts, :sine_filtered, false),
       input_incomplete: Keyword.get(opts, :input_incomplete, []),
@@ -2531,28 +2535,37 @@ defmodule Astraea.Prover do
                true <- guards_within?(unit_c, clause_item) or (state.avatar and state.avatar_model),
                {:ok, subst} <- Arena.match_pattern(state.arena, unit_atom, target_atom),
                true <- Demodulator.idempotent?(state.arena, subst) do
-            {pol, target_atom, unit_c, unit_pol, unit_atom, subst}
+            {:unit_subst, pol, target_atom, unit_c, unit_pol, unit_atom, subst}
           else
             _ -> nil
           end
         end)
-      end)
+      end) || find_isolated_unit_match(state, clause_item)
 
     case match_res do
       nil ->
         {:ok, state, clause_item}
 
-      {_pol, target_atom, unit_c, unit_pol, unit_atom, subst} ->
-        {st, unit_inst, _} = apply_subst_if_needed(state, unit_c, subst, unit_atom)
+      {mode, _pol, target_atom, unit_c, unit_pol, unit_atom, subst} ->
+        {st, unit_inst, clause_inst, resolve_target} =
+          case mode do
+            :unit_subst ->
+              {st, ui, _} = apply_subst_if_needed(state, unit_c, subst, unit_atom)
+              {st, ui, clause_item, target_atom}
+
+            :clause_subst ->
+              {st, ci, ta} = apply_subst_if_needed(state, clause_item, subst, target_atom)
+              {st, unit_c, ci, ta}
+          end
 
         {pos_inst, neg_inst} =
           if unit_pol == :pos do
-            {unit_inst, clause_item}
+            {unit_inst, clause_inst}
           else
-            {clause_item, unit_inst}
+            {clause_inst, unit_inst}
           end
 
-        case find_resolvable_atom(st.arena, pos_inst.lits, neg_inst.lits, target_atom) do
+        case find_resolvable_atom(st.arena, pos_inst.lits, neg_inst.lits, resolve_target) do
           {:ok, arena, resolve_atom, pos_lit, neg_lit} ->
             st = %{st | arena: arena}
 
@@ -2596,6 +2609,75 @@ defmodule Astraea.Prover do
         end
     end
   end
+
+  # Reverse unit simplification for variable-isolated literals: if `clause_item`
+  # has `>= 2` literals and literal `{pol, target_atom}` contains free variables
+  # that do NOT occur in any other literal of `clause_item` (e.g. `~a(X, Y) | C`),
+  # then any opposite-polarity unit `unit_c` that is an instance of `target_atom`
+  # strictly eliminates `{pol, target_atom}` via `:subst` on `clause_item` + `:resolve`,
+  # leaving every remaining literal unchanged.
+  defp find_isolated_unit_match(%__MODULE__{fp_index: fp} = state, clause_item)
+       when fp != nil do
+    if MapSet.size(clause_item.lits) < 2 or MapSet.size(clause_item.fvar_ids) == 0 do
+      nil
+    else
+      lit_fvs =
+        Enum.map(clause_item.lits, fn {pol, atom} ->
+          {pol, atom, MapSet.new(Arena.fvar_ids(state.arena, atom))}
+        end)
+
+      isolated =
+        Enum.filter(lit_fvs, fn {_pol, atom, fvs} ->
+          MapSet.size(fvs) > 0 and
+            Enum.all?(lit_fvs, fn {_p2, a2, fvs2} ->
+              a2 == atom or MapSet.disjoint?(fvs, fvs2)
+            end)
+        end)
+
+      Enum.find_value(isolated, fn {pol, target_atom, _fvs} ->
+        opp = opposite(pol)
+
+        fps =
+          case get_atom_fp(state.arena, clause_item, target_atom) do
+            {:eq, {q0, q1, q2, q3, q4, q5, q6, q7} = fp_v, _l, _r} ->
+              [fp_v, {q0, q2, q1, q3, q6, q7, q4, q5}]
+
+            {:other, fp_v} ->
+              [fp_v]
+          end
+
+        state.fp_index.atoms
+        |> FingerprintIndex.query(fps, :unify, fp_query_opts(state, state.fp_index.atoms))
+        |> Enum.find_value(fn hits ->
+          Enum.find_value(hits, fn
+            {uid, ^opp} ->
+              case Map.get(state.active_by_id, uid) do
+                %{unit_lit: {unit_pol, unit_atom}} = unit_c ->
+                  with true <- unit_c.id != clause_item.id,
+                       true <-
+                         guards_within?(unit_c, clause_item) or
+                           (state.avatar and state.avatar_model),
+                       true <- MapSet.disjoint?(clause_item.fvar_ids, unit_c.fvar_ids),
+                       {:ok, subst} <- Arena.match_pattern(state.arena, target_atom, unit_atom),
+                       true <- Demodulator.idempotent?(state.arena, subst) do
+                    {:clause_subst, pol, target_atom, unit_c, unit_pol, unit_atom, subst}
+                  else
+                    _ -> nil
+                  end
+
+                _ ->
+                  nil
+              end
+
+            _ ->
+              nil
+          end)
+        end)
+      end)
+    end
+  end
+
+  defp find_isolated_unit_match(_state, _clause_item), do: nil
 
   # Non-Unit Contextual Simplify-Reflect (`Astraea.Engine.Csr`):
   # Strips a literal from `item` when an active clause `D` (2..5 literals, guards
@@ -3530,8 +3612,13 @@ defmodule Astraea.Prover do
   end
 
   defp resolvable_pairs(%__MODULE__{} = state, c1, c2) do
-    el1 = item_eligible(state.arena, c1, state.ord_opts)
-    el2 = item_eligible(state.arena, c2, state.ord_opts)
+    ur? =
+      state.ur_resolution? and
+        ((MapSet.size(c1.lits) == 1 and MapSet.size(c2.lits) == 2) or
+           (MapSet.size(c1.lits) == 2 and MapSet.size(c2.lits) == 1))
+
+    el1 = if ur?, do: c1.lits, else: item_eligible(state.arena, c1, state.ord_opts)
+    el2 = if ur?, do: c2.lits, else: item_eligible(state.arena, c2, state.ord_opts)
 
     for {pol1, a1} <- el1,
         {pol2, a2} <- el2,
@@ -5883,8 +5970,30 @@ defmodule Astraea.Prover do
       Enum.any?(args, &Terms.subterm?(arena, other, &1)) or
       (length(other_args) == length(args) and
          Arena.type_of(arena, other_head) == Arena.type_of(arena, head)) or
+      (not Terms.fvar?(arena, other_head) and
+         partial_app_type_matches?(
+           arena,
+           other_head,
+           other_args,
+           Arena.type_of(arena, head),
+           length(args)
+         )) or
       (miller_pattern_args?(arena, args) and
          not Arena.occurs_fvar?(arena, other, elem(Arena.get_node(arena, head), 3)))
+  end
+
+  defp partial_app_type_matches?(arena, other_head, other_args, head_ty, n_args) do
+    extra = length(other_args) - n_args
+    extra > 0 and drop_arrow_args(arena, Arena.type_of(arena, other_head), extra) == head_ty
+  end
+
+  defp drop_arrow_args(_arena, ty, 0), do: ty
+
+  defp drop_arrow_args(arena, ty, n) when n > 0 do
+    case Arena.type_def(arena, ty) do
+      {:arrow, _dom, cod} -> drop_arrow_args(arena, cod, n - 1)
+      _ -> nil
+    end
   end
 
   defp miller_pattern_args?(arena, args) do

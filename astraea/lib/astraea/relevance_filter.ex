@@ -47,7 +47,7 @@ defmodule Astraea.RelevanceFilter do
   @default_passmark 0.56
   @default_aging 2.35
 
-  @seed_roles ["negated_conjecture"]
+  @seed_roles ["negated_conjecture", "hypothesis", "assumption"]
 
   @type config :: :auto | %{optional(:passmark) => float(), optional(:aging) => float()}
   @type axiom :: {String.t(), String.t(), Arena.term_id()}

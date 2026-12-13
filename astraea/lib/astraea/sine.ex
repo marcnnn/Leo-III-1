@@ -42,7 +42,7 @@ defmodule Astraea.Sine do
   # `RelevanceFilterControl.passingThreshold`
   @passing_threshold 25
 
-  @seed_roles ["negated_conjecture"]
+  @seed_roles ["negated_conjecture", "hypothesis", "assumption"]
 
   @typedoc """
   A SInE configuration (Leo-III `SineConfig`): `tolerance` (the `--sine` threshold),

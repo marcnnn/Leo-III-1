@@ -205,6 +205,66 @@ defmodule Astraea.ClausifierLeoTest do
       # `n_is = e_is @ big` beta-reduces to `^X: ^Y: X = Y`, so the goal is `~(a = a)`.
       assert Astraea.Tstp.clause_key(arena, goal) == "neg (a = a)"
     end
+
+    test "unfold: :none keeps definitions pointwise without inlining" do
+      src = """
+      thf(lt_t, type, lt: $i > $i > $o).
+      thf(add_t, type, add: $i > $i > $i).
+      thf(a_t, type, a: $i). thf(b_t, type, b: $i).
+      thf(def_lt, axiom, lt = (^ [X: $i, Y: $i]: (? [K: $i]: ((add @ X @ K) = Y)))).
+      thf(ax, axiom, lt @ a @ b).
+      thf(conj, conjecture, lt @ a @ b).
+      """
+
+      {arena, _clauses, info} = Clausifier.clausify_with_info(lower(src), unfold: :none)
+      [goal] = MapSet.to_list(info.goal_clauses)
+      assert Astraea.Tstp.clause_key(arena, goal) == "neg ((lt @ a) @ b)"
+    end
+
+    test "lift_lambdas: true lifts nested lambdas to lam_<hash> with pointwise defining clauses" do
+      src = """
+      thf(h_t, type, h: ($i > $o) > $o).
+      thf(p_t, type, p: $i > $o).
+      thf(q_t, type, q: $i > $o).
+      thf(a_t, type, a: $i).
+      thf(ax1, axiom, ! [F: $i > $o]: ((h @ F) => (F @ a))).
+      thf(ax2, axiom, h @ (^ [X: $i]: ((p @ X) & (q @ X)))).
+      thf(conj, conjecture, p @ a).
+      """
+
+      {arena, clauses, _info} = Clausifier.clausify_with_info(lower(src), lift_lambdas: true)
+      keys = Enum.map(clauses, &Astraea.Tstp.clause_key(arena, &1))
+      refute Enum.any?(keys, &String.contains?(&1, "^ ["))
+      assert Enum.any?(keys, &String.contains?(&1, "lam_"))
+      assert {:proved, steps, stats} = Prover.prove_clauses(arena, clauses, timeout_ms: 3_000)
+      assert :ok = ProofChecker.verify_refutation(stats.arena, steps)
+    end
+
+    test "rename_shared: true collapses repeated quantified subformulas with LCF verification" do
+      src = """
+      thf(c0_t, type, c0: $i).
+      thf(f_t, type, f: $i > $i).
+      thf(a_t, type, a: $i).
+      thf(conj, conjecture,
+        ((! [R: $i > $o]: (((R @ c0) & (! [X: $i]: ((R @ X) => (R @ (f @ X))))) => (R @ a)))
+         => (! [R: $i > $o]: (((R @ c0) & (! [X: $i]: ((R @ X) => (R @ (f @ X))))) => (R @ (f @ a)))))).
+      """
+
+      {arena, clauses, _info} =
+        Clausifier.clausify_with_info(lower(src), rename_shared: true, renaming: true)
+
+      keys = Enum.map(clauses, &Astraea.Tstp.clause_key(arena, &1))
+      assert Enum.any?(keys, &String.contains?(&1, "sub_"))
+
+      assert {:proved, steps, stats} =
+               Prover.prove_clauses(arena, clauses,
+                 ordered: true,
+                 literal_selection: :neg_max,
+                 timeout_ms: 3_000
+               )
+
+      assert :ok = ProofChecker.verify_refutation(stats.arena, steps)
+    end
   end
 
   describe "Andrews equality" do

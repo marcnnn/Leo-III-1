@@ -159,6 +159,20 @@ defmodule Astraea.SineLeo3Test do
       assert :ok = ProofChecker.verify_refutation(stats.arena, steps)
     end
 
+    test "hypothesis formulas seed the selection and are never dropped" do
+      src =
+        String.replace(
+          chain_problem(30),
+          "thf(r1, axiom, c @ a).",
+          "thf(r1, hypothesis, c @ a)."
+        )
+
+      {arena, clauses, info} = Clausifier.clausify_with_info(lower(src), sine: "1.0;3;1")
+      assert info.axioms_dropped > 0
+      keys = Enum.map(clauses, &Astraea.Tstp.clause_key(arena, &1))
+      assert "pos (c @ a)" in keys
+    end
+
     test "defined symbols trigger their bodies' symbols" do
       src =
         chain_problem(30)

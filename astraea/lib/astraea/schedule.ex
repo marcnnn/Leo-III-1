@@ -398,6 +398,80 @@ defmodule Astraea.Schedule do
     )
   end
 
+  defp sine_no_unfold_opts(goal_opts) do
+    Keyword.merge(goal_opts,
+      sine: "1.5;100;3",
+      unfold: :none,
+      avatar: false,
+      literal_selection: :neg_max,
+      max_clause_lits: 12,
+      max_clause_weight: 160,
+      pick_ratio: [goal: 4, score: 2, age: 1]
+    )
+  end
+
+  defp sine_form_ll_opts(goal_opts) do
+    Keyword.merge(goal_opts,
+      sine: "2.0;200;4",
+      unfold: :formulas,
+      max_unfolded_size: 12,
+      lift_lambdas: true,
+      avatar: false,
+      literal_selection: :neg_max,
+      max_clause_lits: 12,
+      max_clause_weight: 160,
+      pick_ratio: [goal: 4, score: 2, age: 1]
+    )
+  end
+
+  defp sine_wide_no_unfold_opts(goal_opts) do
+    Keyword.merge(goal_opts,
+      sine: "2.5;250;4",
+      unfold: :none,
+      avatar: false,
+      literal_selection: :neg_max,
+      max_clause_lits: 12,
+      max_clause_weight: 160,
+      pick_ratio: [goal: 4, score: 2, age: 1]
+    )
+  end
+
+  defp nosine_no_unfold_opts(goal_opts) do
+    Keyword.merge(goal_opts,
+      sine_limit: nil,
+      unfold: :none,
+      avatar: false,
+      literal_selection: :neg_max,
+      max_clause_lits: 12,
+      max_clause_weight: 160,
+      pick_ratio: [goal: 4, score: 2, age: 1]
+    )
+  end
+
+  defp rename_shared_neg_opts(goal_opts) do
+    Keyword.merge(goal_opts,
+      rename_shared: true,
+      renaming: true,
+      ordered: true,
+      literal_selection: :neg_max,
+      avatar: false,
+      max_clause_lits: 10,
+      max_clause_weight: 100
+    )
+  end
+
+  defp unord_ren_ho_opts(goal_opts) do
+    Keyword.merge(goal_opts,
+      renaming: true,
+      ordered: false,
+      flex_resolution: :all,
+      unifier_count: 5,
+      unify_depth: 6,
+      max_clause_lits: 10,
+      max_clause_weight: 80
+    )
+  end
+
   defp multi_core_strategies(axiom_count) do
     wide = Map.new(Portfolio.wide_strategies(18))
     base_strategies = strategies()
@@ -406,25 +480,28 @@ defmodule Astraea.Schedule do
     lead =
       if axiom_count > 60 do
         [
+          %{name: :sine_no_unfold, share: 1, opts: sine_no_unfold_opts(goal_opts)},
+          %{name: :sine_form_ll, share: 1, opts: sine_form_ll_opts(goal_opts)},
+          %{name: :sine_wide_no_unfold, share: 1, opts: sine_wide_no_unfold_opts(goal_opts)},
           %{name: :sine_goal_av, share: 1, opts: sine_goal_av_opts(goal_opts)},
           %{name: :sine_goal_med, share: 1, opts: sine_goal_med_opts(goal_opts)},
           %{name: :goal_standard, share: 1, opts: goal_opts},
           %{name: :broad_breadth, share: 1, opts: Map.fetch!(wide, :broad_breadth)},
-          %{name: :sine_tight_10, share: 1, opts: Keyword.put(goal_opts, :sine, "1.0;20;2")},
-          %{name: :tight_neg_select, share: 1, opts: Map.fetch!(wide, :tight_neg_select)},
-          %{name: :inline_prim_subst, share: 1, opts: Map.fetch!(wide, :inline_prim_subst)},
-          %{name: :complete_saturation, share: 1, opts: Map.fetch!(wide, :complete_saturation)}
+          if(axiom_count > 1000,
+            do: %{name: :nosine_no_unfold, share: 1, opts: nosine_no_unfold_opts(goal_opts)},
+            else: %{name: :complete_saturation, share: 1, opts: Map.fetch!(wide, :complete_saturation)}
+          )
         ]
       else
         [
           %{name: :tight_neg_select, share: 1, opts: Map.fetch!(wide, :tight_neg_select)},
+          %{name: :rename_shared_neg, share: 1, opts: rename_shared_neg_opts(goal_opts)},
+          %{name: :unord_ren_ho, share: 1, opts: unord_ren_ho_opts(goal_opts)},
           %{name: :goal_standard, share: 1, opts: goal_opts},
           %{name: :inline_prim_subst, share: 1, opts: Map.fetch!(wide, :inline_prim_subst)},
-          %{name: :broad_deep_unify, share: 1, opts: Map.fetch!(wide, :broad_deep_unify)},
           %{name: :complete_saturation, share: 1, opts: Map.fetch!(wide, :complete_saturation)},
-          %{name: :eval_reflection, share: 1, opts: Map.fetch!(wide, :eval_reflection)},
-          %{name: :broad_breadth, share: 1, opts: Map.fetch!(wide, :broad_breadth)},
-          %{name: :induction, share: 1, opts: Map.fetch!(wide, :induction)}
+          %{name: :broad_deep_unify, share: 1, opts: Map.fetch!(wide, :broad_deep_unify)},
+          %{name: :broad_breadth, share: 1, opts: Map.fetch!(wide, :broad_breadth)}
         ]
       end
 
@@ -439,29 +516,24 @@ defmodule Astraea.Schedule do
     by_name = Map.new(base_strategies, &{&1.name, &1})
 
     large_theory? = axiom_count > 60
+    huge_theory? = axiom_count > 1000
     goal_opts = Map.fetch!(wide, :goal_standard)
 
-    sine_burst =
+    lead_burst =
       if large_theory? do
         [
-          %{
-            name: :sine_tight_10,
-            share: 0.15,
-            opts: Keyword.put(goal_opts, :sine, "1.0;20;2")
-          },
-          %{
-            name: :sine_goal_med,
-            share: 0.50,
-            opts: sine_goal_med_opts(goal_opts)
-          },
-          %{
-            name: :sine_goal_av,
-            share: 0.30,
-            opts: sine_goal_av_opts(goal_opts)
-          }
+          %{name: :sine_tight_10, share: 0.15, opts: Keyword.put(goal_opts, :sine, "1.0;20;2")},
+          %{name: :sine_no_unfold, share: 0.35, opts: sine_no_unfold_opts(goal_opts)},
+          %{name: :sine_form_ll, share: 0.45, opts: sine_form_ll_opts(goal_opts)},
+          %{name: :sine_wide_no_unfold, share: 0.35, opts: sine_wide_no_unfold_opts(goal_opts)},
+          %{name: :sine_goal_med, share: 0.50, opts: sine_goal_med_opts(goal_opts)},
+          %{name: :sine_goal_av, share: 0.30, opts: sine_goal_av_opts(goal_opts)}
         ]
       else
-        []
+        [
+          %{name: :rename_shared_neg, share: 0.25, opts: rename_shared_neg_opts(goal_opts)},
+          %{name: :unord_ren_ho, share: 0.25, opts: unord_ren_ho_opts(goal_opts)}
+        ]
       end
 
     phase1 =
@@ -470,7 +542,11 @@ defmodule Astraea.Schedule do
           cond do
             large_theory? and name == :eval_reflection -> share - 0.10
             large_theory? and name == :induction -> share - 0.10
-            not large_theory? and name == :tight_neg_select -> share + 0.40
+            large_theory? and name == :tight_neg_select -> share - 0.10
+            large_theory? and name in [:inline_prim_subst, :broad_deep_unify, :wide_sine_weight] ->
+              share - 0.05
+            not large_theory? and name == :tight_neg_select -> share + 0.20
+            not large_theory? and name == :wide_sine_weight -> share - 0.10
             true -> share
           end
 
@@ -478,22 +554,33 @@ defmodule Astraea.Schedule do
       end
 
     phase2 =
-      for {name, share} <- @long_one_core_phase2 do
-        adj_share =
-          cond do
-            large_theory? and name == :complete_saturation -> share - 0.65
-            large_theory? and name == :fluid -> share - 0.10
-            not large_theory? and name == :goal_standard -> share - 0.40
-            true -> share
-          end
+      if huge_theory? do
+        [
+          %{name: :nosine_no_unfold, share: 1.80, opts: nosine_no_unfold_opts(goal_opts)},
+          %{Map.fetch!(by_name, :goal_standard) | share: 0.35},
+          %{Map.fetch!(by_name, :broad_breadth) | share: 0.25}
+        ]
+      else
+        for {name, share} <- @long_one_core_phase2 do
+          adj_share =
+            cond do
+              large_theory? and name == :complete_saturation -> share - 0.65
+              large_theory? and name == :goal_standard -> share - 0.45
+              large_theory? and name == :broad_breadth -> share - 0.35
+              large_theory? and name == :fluid -> share - 0.20
+              not large_theory? and name == :goal_standard -> share - 0.45
+              not large_theory? and name == :broad_breadth -> share - 0.15
+              true -> share
+            end
 
-        %{Map.fetch!(by_name, name) | share: adj_share}
+          %{Map.fetch!(by_name, name) | share: adj_share}
+        end
       end
 
-    used = MapSet.new(Enum.map(sine_burst ++ phase1 ++ phase2, & &1.name))
+    used = MapSet.new(Enum.map(lead_burst ++ phase1 ++ phase2, & &1.name))
     tail = Enum.reject(base_strategies, &MapSet.member?(used, &1.name))
 
-    sine_burst ++ phase1 ++ phase2 ++ tail
+    lead_burst ++ phase1 ++ phase2 ++ tail
   end
 
   defp run(_lowered, [], _cores, _deadline, _opts, best), do: finish(best)

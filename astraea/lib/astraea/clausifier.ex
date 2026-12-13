@@ -251,6 +251,15 @@ defmodule Astraea.Clausifier do
         {ar, [norm_id | acc]}
       end)
 
+    # 3b. Dual-polarity shared quantified subformula renaming (`rename_shared: true`):
+    # replaces repeated quantified subformulas (e.g., identical inductive/transitivity
+    # predicates appearing in both hypotheses and goal in `SEV141^5`, `SEV212^5`) with
+    # a single content-addressed predicate `sub_<hash>` and one bidirectional axiom.
+    {arena, prep_axioms, prep_conjs} =
+      if Keyword.get(opts, :rename_shared, false),
+        do: rename_shared_subformulas(arena, prep_axioms, prep_conjs),
+        else: {arena, prep_axioms, prep_conjs}
+
     {arena, prep_axioms} =
       if Keyword.get(opts, :instantiate_sets, false),
         do: instantiate_sets(arena, prep_axioms, prep_conjs),
@@ -305,6 +314,15 @@ defmodule Astraea.Clausifier do
         st = put_cnf(st, {:neg, term_id}, cls)
         {ar, fvar, acc ++ cls, %{st | goal: cls ++ st.goal}}
       end)
+
+    # 4b. Optional lambda lifting (`lift_lambdas: true`): replaces lambda terms inside
+    # clauses with content-addressed fresh constants `lam_<hash> @ X1 @ ... @ Xm` and
+    # adds their pointwise defining axioms `! [X1..Xm, B1..Bk]: lam_<hash> @ ... = body`,
+    # exposing nested formulas and equations to first-order superposition & demodulation.
+    {arena, next_fvar, all_clauses, st} =
+      if Keyword.get(opts, :lift_lambdas, false),
+        do: lift_clauses(arena, all_clauses, next_fvar, st),
+        else: {arena, next_fvar, all_clauses, st}
 
     # 5. Clause-level Andrews equality (`ReplaceAndrewsEq`), as extra instances
     {arena, extra, st} =
@@ -581,15 +599,22 @@ defmodule Astraea.Clausifier do
     end
   end
 
+  # Only keep peeled hypotheses as SInE seeds when there are few of them (`<= 8`);
+  # Megalodon/SEU conjectures encode 100-300 library lemmas as a top-level implication
+  # chain `L1 => L2 => ... => Ln => G`, so peeling those as `"axiom"` lets SInE
+  # filter irrelevant library lemmas instead of keeping all 200+ as seeds.
+  @max_peeled_seed_hyps 8
+
   defp peel_conjecture_implications(arena, conjectures, def_map, raw_axioms) do
     {peeled_hyps, new_conjs} =
       Enum.reduce(conjectures, {[], []}, fn {name, term_id}, {hyps, conjs} ->
         {h_list, goal_id} = peel_imp_chain(arena, term_id, def_map, [])
+        hyp_role = if length(h_list) <= @max_peeled_seed_hyps, do: "hypothesis", else: "axiom"
 
         named_hyps =
           h_list
           |> Enum.with_index(1)
-          |> Enum.map(fn {h_id, idx} -> {"#{name}_hyp_#{idx}", "hypothesis", h_id} end)
+          |> Enum.map(fn {h_id, idx} -> {"#{name}_hyp_#{idx}", hyp_role, h_id} end)
 
         {named_hyps ++ hyps, [{name, goal_id} | conjs]}
       end)
@@ -1241,19 +1266,44 @@ defmodule Astraea.Clausifier do
   defp prepare_axioms(%TptpLower{} = lowered, opts) do
     arena = lowered.arena
 
-    # 1. Extract constant definitions `c = rhs` and inline across axioms & conjectures
+    # 1. Extract constant definitions `c = rhs` and inline across axioms & conjectures.
+    #    `unfold: :none` still converts `c = ^[X]: b` to pointwise `![X]: c @ X = b`
+    #    (E's `lambda_to_forall`), but inlines zero definitions so FO symbols like
+    #    `ord_less_nat` and `min_dist_capacity` stay intact (`ITP048^1`, `SEU704^1`).
     {arena, all_defs, all_names} = extract_definitions(arena, lowered.axioms)
-    max_unfold = Keyword.get(opts, :max_unfolded_size, @max_unfolded_size)
-    {arena, def_map, def_names} = bound_unfolding(arena, all_defs, all_names, max_unfold)
+    unfold_mode = Keyword.get(opts, :unfold, :all)
 
-    # `unfold: :formulas` (E's `unroll_only_formulas`) inlines only the definitions
-    # of `$o` constants and keeps lambda definitions such as `subset` as symbols.
-    {def_map, def_names} =
-      if Keyword.get(opts, :unfold, :all) == :formulas do
-        formula? = fn {const_id, _} -> Arena.type_of(arena, const_id) == 0 end
-        {Map.filter(def_map, formula?), Map.filter(def_names, formula?)}
-      else
-        {def_map, def_names}
+    {arena, def_map, def_names} =
+      case unfold_mode do
+        :none ->
+          {arena, %{}, %{}}
+
+        _ ->
+          max_unfold = Keyword.get(opts, :max_unfolded_size, @max_unfolded_size)
+
+          if unfold_mode == :formulas do
+            # `unfold: :formulas` (E's `unroll_only_formulas`): always inline `$o`
+            # formula/lemma definitions (bounded by `@max_unfolded_size`), and if an
+            # explicit `:max_unfolded_size` was also passed (e.g. `12`), inline tiny
+            # non-`$o` alias definitions like `breln1` up to that size while keeping
+            # heavy combinators (`subset`, `cartprod`, `nat`) opaque.
+            {ar, form_defs, form_names} =
+              bound_unfolding(arena, all_defs, all_names, @max_unfolded_size)
+
+            o_defs = Map.filter(form_defs, fn {c, _} -> Arena.type_of(ar, c) == 0 end)
+            o_names = Map.filter(form_names, fn {c, _} -> Arena.type_of(ar, c) == 0 end)
+
+            if Keyword.has_key?(opts, :max_unfolded_size) and max_unfold > 0 do
+              {ar, small_defs, small_names} =
+                bound_unfolding(ar, all_defs, all_names, max_unfold)
+
+              {ar, Map.merge(small_defs, o_defs), Map.merge(small_names, o_names)}
+            else
+              {ar, o_defs, o_names}
+            end
+          else
+            bound_unfolding(arena, all_defs, all_names, max_unfold)
+          end
       end
 
     defined_names = MapSet.new(Map.values(def_names))
@@ -2037,6 +2087,492 @@ defmodule Astraea.Clausifier do
 
         {:ok, arena, fvar_after, renamed_clause}
       end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # 4b. Lambda Lifting (`lift_lambdas: true`)
+  # ---------------------------------------------------------------------------
+
+  @max_lambda_lift_passes 4
+
+  defp lift_clauses(%Arena{} = arena, clauses, next_fvar, st) do
+    goal_set = MapSet.new(st.goal)
+
+    {arena, next_fvar, lifted_clauses, st, goal_set, _seen} =
+      lift_wave(arena, clauses, next_fvar, st, goal_set, MapSet.new(), 0)
+
+    {arena, next_fvar, lifted_clauses, %{st | goal: MapSet.to_list(goal_set)}}
+  end
+
+  defp lift_wave(arena, clauses, next_fvar, st, goal_set, seen, pass) do
+    {arena, rev_cls, seen, new_defs, goal_set, levels} =
+      Enum.reduce(clauses, {arena, [], seen, [], goal_set, st.levels}, fn cl,
+                                                                          {ar, acc, s_acc, d_acc,
+                                                                           g_set, lv} ->
+        {ar2, lits2, changed?, s_acc2, d_acc2} =
+          Enum.reduce(cl, {ar, [], false, s_acc, d_acc}, fn {pol, atom}, {a, ls, ch, s, ds} ->
+            {a2, atom2, s2, ds2} = lift_term(a, atom, s, ds, 0)
+            {a2, [{pol, atom2} | ls], ch or atom2 != atom, s2, ds2}
+          end)
+
+        if changed? do
+          cl2 = MapSet.new(lits2)
+          g_set2 = if MapSet.member?(g_set, cl), do: MapSet.put(g_set, cl2), else: g_set
+
+          lv2 =
+            case Map.fetch(lv, cl) do
+              {:ok, l} -> Map.update(lv, cl2, l, &min(&1, l))
+              :error -> lv
+            end
+
+          {ar2, [cl2 | acc], s_acc2, d_acc2, g_set2, lv2}
+        else
+          {ar2, [cl | acc], s_acc2, d_acc2, g_set, lv}
+        end
+      end)
+
+    st = %{st | levels: levels}
+    out_clauses = Enum.reverse(rev_cls)
+
+    if new_defs == [] or pass >= @max_lambda_lift_passes do
+      {arena, next_fvar, out_clauses, st, goal_set, seen}
+    else
+      {arena, next_fvar, def_clauses, st} =
+        Enum.reduce(Enum.reverse(new_defs), {arena, next_fvar, [], st}, fn def_ax,
+                                                                           {ar, fv, acc, s} ->
+          {ar2, fv2, cls, s2} = formula_to_clauses(ar, def_ax, :pos, fv, s)
+          {ar2, fv2, acc ++ cls, s2}
+        end)
+
+      {arena, next_fvar, lifted_defs, st, goal_set, seen} =
+        lift_wave(arena, def_clauses, next_fvar, st, goal_set, seen, pass + 1)
+
+      {arena, next_fvar, out_clauses ++ lifted_defs, st, goal_set, seen}
+    end
+  end
+
+  defp lift_term(arena, term_id, seen, defs, depth) do
+    case Arena.get_node(arena, term_id) do
+      {@tag_lam, _, _, _dom, _body} ->
+        if depth == 0 and not Arena.has_loose_bvar?(arena, term_id, 0) do
+          fvars = ordered_fvars(arena, term_id, [])
+
+          {arena, closed} =
+            Enum.reduce(Enum.reverse(fvars), {arena, term_id}, fn fv, {ar, acc} ->
+              {ar, abs} = Arena.abstract_subterm(ar, acc, fv)
+              Arena.mk_lam(ar, Arena.type_of(ar, fv), abs)
+            end)
+
+          <<hash::64, _::binary>> =
+            :crypto.hash(:sha256, ["lam", Arena.canonical_bytes(arena, closed)])
+
+          name =
+            "lam_" <> String.downcase(String.pad_leading(Integer.to_string(hash, 16), 16, "0"))
+
+          {arena, c} = Arena.mk_const(arena, name, Arena.type_of(arena, closed))
+
+          {arena, rep} =
+            Enum.reduce(fvars, {arena, c}, fn fv, {ar, acc} -> Arena.mk_app(ar, acc, fv) end)
+
+          if MapSet.member?(seen, name) do
+            {arena, rep, seen, defs}
+          else
+            {arena, def_ax} = definition_axiom(arena, c, closed)
+            {arena, rep, MapSet.put(seen, name), [def_ax | defs]}
+          end
+        else
+          {arena, term_id, seen, defs}
+        end
+
+      {@tag_app, _, _, left, right} ->
+        {arena, l2, seen, defs} = lift_term(arena, left, seen, defs, depth)
+        {arena, r2, seen, defs} = lift_term(arena, right, seen, defs, depth)
+
+        if l2 == left and r2 == right do
+          {arena, term_id, seen, defs}
+        else
+          {arena, id2} = Arena.mk_app(arena, l2, r2)
+          {arena, id2, seen, defs}
+        end
+
+      {@tag_eq, _, _, left, right} ->
+        {arena, l2, seen, defs} = lift_term(arena, left, seen, defs, depth)
+        {arena, r2, seen, defs} = lift_term(arena, right, seen, defs, depth)
+
+        if l2 == left and r2 == right do
+          {arena, term_id, seen, defs}
+        else
+          {arena, id2} = Arena.mk_eq(arena, l2, r2)
+          {arena, id2, seen, defs}
+        end
+
+      {@tag_or, _, _, left, right} ->
+        {arena, l2, seen, defs} = lift_term(arena, left, seen, defs, depth)
+        {arena, r2, seen, defs} = lift_term(arena, right, seen, defs, depth)
+
+        if l2 == left and r2 == right do
+          {arena, term_id, seen, defs}
+        else
+          {arena, id2} = Arena.mk_or(arena, l2, r2)
+          {arena, id2, seen, defs}
+        end
+
+      {@tag_not, _, _, arg, _} ->
+        {arena, a2, seen, defs} = lift_term(arena, arg, seen, defs, depth)
+
+        if a2 == arg do
+          {arena, term_id, seen, defs}
+        else
+          {arena, id2} = Arena.mk_not(arena, a2)
+          {arena, id2, seen, defs}
+        end
+
+      {@tag_forall, _, _, dom, body} ->
+        {arena, b2, seen, defs} = lift_term(arena, body, seen, defs, depth + 1)
+
+        if b2 == body do
+          {arena, term_id, seen, defs}
+        else
+          {arena, id2} = Arena.mk_forall(arena, dom, b2)
+          {arena, id2, seen, defs}
+        end
+
+      _ ->
+        {arena, term_id, seen, defs}
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # 3b. Dual-Polarity Shared Quantified Subformula Renaming
+  # ---------------------------------------------------------------------------
+
+  @min_shared_subformula_size 10
+  @max_shared_subformula_vars 4
+
+  defp rename_shared_subformulas(%Arena{} = arena, prep_axioms, prep_conjs) do
+    scan_axioms? = length(prep_axioms) <= 30
+
+    # Pass 1: count canonical closed abstractions of `@tag_forall` subformulas.
+    {arena, counts} =
+      Enum.reduce(prep_conjs, {arena, %{}}, fn id, {ar, acc} ->
+        count_shared_foralls(ar, id, [], acc)
+      end)
+
+    {arena, counts} =
+      if scan_axioms? do
+        Enum.reduce(prep_axioms, {arena, counts}, fn {_role, id}, {ar, acc} ->
+          count_shared_foralls(ar, id, [], acc)
+        end)
+      else
+        {arena, counts}
+      end
+
+    repeated =
+      counts
+      |> Enum.filter(fn {_closed_id, n} -> n >= 2 end)
+      |> MapSet.new(&elem(&1, 0))
+
+    if MapSet.size(repeated) == 0 do
+      {arena, prep_axioms, prep_conjs}
+    else
+      # Pass 2: top-down replace maximal repeated subformulas with `sub_<hash> @ args`
+      # and collect `closed_id -> {name, sym}` for each emitted predicate.
+      {arena, prep_conjs2, defs_map} =
+        Enum.reduce(prep_conjs, {arena, [], %{}}, fn id, {ar, acc, dm} ->
+          {ar2, id2, dm2} = replace_shared_foralls(ar, id, [], repeated, dm)
+          {ar2, [id2 | acc], dm2}
+        end)
+
+      {arena, prep_axioms2, defs_map} =
+        if scan_axioms? do
+          Enum.reduce(prep_axioms, {arena, [], defs_map}, fn {role, id}, {ar, acc, dm} ->
+            {ar2, id2, dm2} = replace_shared_foralls(ar, id, [], repeated, dm)
+            {ar2, [{role, id2} | acc], dm2}
+          end)
+        else
+          {arena, Enum.reverse(prep_axioms), defs_map}
+        end
+
+      # Pass 3: rewrite nested repeated subformulas inside each emitted definition's
+      # body (excluding the definition's own `closed_id` to prevent tautologies `p = p`),
+      # then emit the bidirectional defining axioms.
+      {arena, def_axioms} =
+        defs_map
+        |> Map.values()
+        |> Enum.reduce({arena, [], defs_map}, fn {sym, closed_id}, {ar, axs, dm} ->
+          {doms, body} = peel_lambdas(ar, closed_id, [])
+          # `doms` is outer-to-inner; `env` is inner-to-outer (`bvar(0)` first).
+          env = Enum.reverse(doms)
+          other_rep = MapSet.delete(repeated, closed_id)
+          {ar2, body2, dm2} = replace_shared_foralls(ar, body, env, other_rep, dm)
+
+          {ar3, closed2} =
+            Enum.reduce(Enum.reverse(doms), {ar2, body2}, fn dom, {a, b} ->
+              Arena.mk_lam(a, dom, b)
+            end)
+
+          {ar4, ax_id} = definition_axiom(ar3, sym, closed2)
+          {ar4, [{"axiom", ax_id} | axs], dm2}
+        end)
+        |> then(fn {ar, axs, dm_final} ->
+          extra =
+            dm_final
+            |> Map.drop(Map.keys(defs_map))
+            |> Map.values()
+
+          Enum.reduce(extra, {ar, axs}, fn {sym, cid}, {a, acc} ->
+            {a2, ax_id} = definition_axiom(a, sym, cid)
+            {a2, [{"axiom", ax_id} | acc]}
+          end)
+        end)
+
+      {arena, Enum.reverse(prep_axioms2) ++ Enum.reverse(def_axioms), Enum.reverse(prep_conjs2)}
+    end
+  end
+
+  defp count_shared_foralls(arena, term_id, env, counts) do
+    case Arena.get_node(arena, term_id) do
+      {@tag_forall, _, _, dom, body} ->
+        {arena, counts} =
+          case canonical_closed_forall(arena, term_id, env) do
+            {:ok, arena, closed_id, _used} ->
+              {arena, Map.update(counts, closed_id, 1, &(&1 + 1))}
+
+            :skip ->
+              {arena, counts}
+          end
+
+        count_shared_foralls(arena, body, [dom | env], counts)
+
+      {@tag_lam, _, _, dom, body} ->
+        count_shared_foralls(arena, body, [dom | env], counts)
+
+      {@tag_not, _, _, arg, _} ->
+        count_shared_foralls(arena, arg, env, counts)
+
+      {tag, _, _, left, right} when tag in [@tag_app, @tag_eq, @tag_or] ->
+        {arena, counts} = count_shared_foralls(arena, left, env, counts)
+        count_shared_foralls(arena, right, env, counts)
+
+      _ ->
+        {arena, counts}
+    end
+  end
+
+  defp replace_shared_foralls(arena, term_id, env, repeated, defs_map) do
+    case Arena.get_node(arena, term_id) do
+      {@tag_forall, _, _, dom, body} ->
+        case canonical_closed_forall(arena, term_id, env) do
+          {:ok, arena, closed_id, used} ->
+            if MapSet.member?(repeated, closed_id) do
+              {arena, rep, defs_map} =
+                make_shared_sub_app(arena, closed_id, used, env, defs_map)
+
+              {arena, rep, defs_map}
+            else
+              {arena, b2, defs_map} =
+                replace_shared_foralls(arena, body, [dom | env], repeated, defs_map)
+
+              if b2 == body do
+                {arena, term_id, defs_map}
+              else
+                {arena, id2} = Arena.mk_forall(arena, dom, b2)
+                {arena, id2, defs_map}
+              end
+            end
+
+          :skip ->
+            {arena, b2, defs_map} =
+              replace_shared_foralls(arena, body, [dom | env], repeated, defs_map)
+
+            if b2 == body do
+              {arena, term_id, defs_map}
+            else
+              {arena, id2} = Arena.mk_forall(arena, dom, b2)
+              {arena, id2, defs_map}
+            end
+        end
+
+      {@tag_lam, _, _, dom, body} ->
+        {arena, b2, defs_map} =
+          replace_shared_foralls(arena, body, [dom | env], repeated, defs_map)
+
+        if b2 == body do
+          {arena, term_id, defs_map}
+        else
+          {arena, id2} = Arena.mk_lam(arena, dom, b2)
+          {arena, id2, defs_map}
+        end
+
+      {@tag_not, _, _, arg, _} ->
+        {arena, a2, defs_map} = replace_shared_foralls(arena, arg, env, repeated, defs_map)
+
+        if a2 == arg do
+          {arena, term_id, defs_map}
+        else
+          {arena, id2} = Arena.mk_not(arena, a2)
+          {arena, id2, defs_map}
+        end
+
+      {@tag_app, _, _, left, right} ->
+        {arena, l2, defs_map} = replace_shared_foralls(arena, left, env, repeated, defs_map)
+        {arena, r2, defs_map} = replace_shared_foralls(arena, right, env, repeated, defs_map)
+
+        if l2 == left and r2 == right do
+          {arena, term_id, defs_map}
+        else
+          {arena, id2} = Arena.mk_app(arena, l2, r2)
+          {arena, id2, defs_map}
+        end
+
+      {@tag_eq, _, _, left, right} ->
+        {arena, l2, defs_map} = replace_shared_foralls(arena, left, env, repeated, defs_map)
+        {arena, r2, defs_map} = replace_shared_foralls(arena, right, env, repeated, defs_map)
+
+        if l2 == left and r2 == right do
+          {arena, term_id, defs_map}
+        else
+          {arena, id2} = Arena.mk_eq(arena, l2, r2)
+          {arena, id2, defs_map}
+        end
+
+      {@tag_or, _, _, left, right} ->
+        {arena, l2, defs_map} = replace_shared_foralls(arena, left, env, repeated, defs_map)
+        {arena, r2, defs_map} = replace_shared_foralls(arena, right, env, repeated, defs_map)
+
+        if l2 == left and r2 == right do
+          {arena, term_id, defs_map}
+        else
+          {arena, id2} = Arena.mk_or(arena, l2, r2)
+          {arena, id2, defs_map}
+        end
+
+      _ ->
+        {arena, term_id, defs_map}
+    end
+  end
+
+  defp canonical_closed_forall(arena, term_id, env) do
+    if Arena.tree_size_exceeds?(arena, term_id, @min_shared_subformula_size - 1) and
+         not Arena.tree_size_exceeds?(arena, term_id, 500) do
+      used = ordered_loose_bvars(arena, term_id, 0, [])
+
+      if length(used) <= @max_shared_subformula_vars and
+           Enum.all?(used, &(&1 < length(env))) do
+        remap = used |> Enum.with_index() |> Map.new()
+        {arena, compressed} = remap_loose_bvars(arena, term_id, 0, remap)
+
+        {arena, closed} =
+          Enum.reduce(used, {arena, compressed}, fn orig_idx, {ar, acc} ->
+            Arena.mk_lam(ar, Enum.at(env, orig_idx), acc)
+          end)
+
+        {:ok, arena, closed, used}
+      else
+        :skip
+      end
+    else
+      :skip
+    end
+  end
+
+  defp make_shared_sub_app(arena, closed_id, used, env, defs_map) do
+    <<hash::64, _::binary>> =
+      :crypto.hash(:sha256, ["sub", Arena.canonical_bytes(arena, closed_id)])
+
+    name =
+      "sub_" <> String.downcase(String.pad_leading(Integer.to_string(hash, 16), 16, "0"))
+
+    {arena, sym} = Arena.mk_const(arena, name, Arena.type_of(arena, closed_id))
+
+    {arena, rep} =
+      Enum.reduce(Enum.reverse(used), {arena, sym}, fn orig_idx, {ar, acc} ->
+        {ar, bv} = Arena.mk_bvar(ar, orig_idx, Enum.at(env, orig_idx))
+        Arena.mk_app(ar, acc, bv)
+      end)
+
+    if Map.has_key?(defs_map, name) do
+      {arena, rep, defs_map}
+    else
+      {arena, rep, Map.put(defs_map, name, {sym, closed_id})}
+    end
+  end
+
+  defp ordered_loose_bvars(arena, term_id, depth, acc) do
+    {tag, flags, _ty, left, right} = Arena.get_node(arena, term_id)
+
+    cond do
+      Bitwise.band(flags, 1) == 0 ->
+        acc
+
+      tag == @tag_bvar ->
+        if left >= depth do
+          idx = left - depth
+          if idx in acc, do: acc, else: acc ++ [idx]
+        else
+          acc
+        end
+
+      tag == @tag_not ->
+        ordered_loose_bvars(arena, left, depth, acc)
+
+      tag in [@tag_lam, @tag_forall] ->
+        ordered_loose_bvars(arena, right, depth + 1, acc)
+
+      tag in [@tag_app, @tag_eq, @tag_or] ->
+        acc = ordered_loose_bvars(arena, left, depth, acc)
+        ordered_loose_bvars(arena, right, depth, acc)
+
+      true ->
+        acc
+    end
+  end
+
+  defp remap_loose_bvars(arena, term_id, depth, remap) do
+    {tag, flags, ty, left, right} = Arena.get_node(arena, term_id)
+
+    cond do
+      Bitwise.band(flags, 1) == 0 ->
+        {arena, term_id}
+
+      tag == @tag_bvar ->
+        if left >= depth do
+          new_idx = Map.fetch!(remap, left - depth) + depth
+          if new_idx == left, do: {arena, term_id}, else: Arena.mk_bvar(arena, new_idx, ty)
+        else
+          {arena, term_id}
+        end
+
+      tag == @tag_not ->
+        {arena, a2} = remap_loose_bvars(arena, left, depth, remap)
+        if a2 == left, do: {arena, term_id}, else: Arena.mk_not(arena, a2)
+
+      tag == @tag_lam ->
+        {arena, b2} = remap_loose_bvars(arena, right, depth + 1, remap)
+        if b2 == right, do: {arena, term_id}, else: Arena.mk_lam(arena, left, b2)
+
+      tag == @tag_forall ->
+        {arena, b2} = remap_loose_bvars(arena, right, depth + 1, remap)
+        if b2 == right, do: {arena, term_id}, else: Arena.mk_forall(arena, left, b2)
+
+      tag == @tag_app ->
+        {arena, l2} = remap_loose_bvars(arena, left, depth, remap)
+        {arena, r2} = remap_loose_bvars(arena, right, depth, remap)
+        if l2 == left and r2 == right, do: {arena, term_id}, else: Arena.mk_app(arena, l2, r2)
+
+      tag == @tag_eq ->
+        {arena, l2} = remap_loose_bvars(arena, left, depth, remap)
+        {arena, r2} = remap_loose_bvars(arena, right, depth, remap)
+        if l2 == left and r2 == right, do: {arena, term_id}, else: Arena.mk_eq(arena, l2, r2)
+
+      tag == @tag_or ->
+        {arena, l2} = remap_loose_bvars(arena, left, depth, remap)
+        {arena, r2} = remap_loose_bvars(arena, right, depth, remap)
+        if l2 == left and r2 == right, do: {arena, term_id}, else: Arena.mk_or(arena, l2, r2)
+
+      true ->
+        {arena, term_id}
     end
   end
 end
