@@ -15,7 +15,7 @@ Axiom relevance is a JEPA problem: a predictor maps the embedding of the proof s
 | `gpu` / `gpusmall` | 4 × GTX 1080 Ti (11 GB) per node, 4 × RTX A5000 (24 GB) per node, 16 cores, 92 GB | 7 1080 Ti nodes idle; A5000 nodes mostly allocated or reserved |
 | `/data/scratch/marcni` | Ceph, works again | relnn data in `relnn/`; existing `mix-cache` (Nx, EXLA 1.0, Axon, Bumblebee), `cuda-12.5`, `llmc/models` (Qwen2.5 0.5B/14B/72B, from another session: do not delete) |
 | home | 25.1 GB used, soft limit 20 GB, 6 days grace | write nothing there; EXLA caches go to scratch |
-| tools | `~/bench/tools/eprover`, `eprover_ho`, Astraea release `astraea_opt12` | E for proof labels, the release for extraction (`bin/astraea_release eval`) |
+| tools | `~/bench/tools/eprover`, `eprover_ho`, Astraea release `astraea_opt12` | E only for the J0 gap comparison; the release for extraction (`bin/astraea_release eval`) and for J1b labels |
 
 Rules: the opt agent has priority on `small`. Check `squeue` before every submission. Use at most 16 cores on `small`, `--nice=1000`, and prefer `micro` and the GPU partitions. Tell the opt thread before any job longer than an hour.
 
@@ -41,17 +41,20 @@ To check: whether the CUDA EXLA build in `~/.cache/xla` matches the 1080 Ti driv
 | Step | Script | Input | Output | Cost |
 |---|---|---|---|---|
 | J1a views | new `scripts/astraea_relevance_views.exs` | TPTP THF + FOF + TFF problems outside every evaluation manifest (about 5.3 k THF, 9.4 k FOF, 3.8 k TFF in v9.3.1; same exclusion rule as `make_train_split.py`) | per axiom: features of the formula and of its clauses (clausify a copy of the problem with that axiom alone; check that `Clausifier.clausify_with_info` keeps the clause-to-axiom link) | about 18 k problems; extraction ran at 1848 problems in a few minutes on 8 login cores, so one `small` job of 16 cores for under an hour |
-| J1b labels | Astraea release (`bin/astraea -t 60 -p`, the 1-core schedule), then `eprover --proof-object --cpu-limit=10 --auto` only on problems Astraea does not prove | FOF/TFF/THF problems with rating < 1, outside the manifests (about 10 k FOF/TFF) | Astraea's TSTP proofs name their inputs with `file(Problem, Name)` like E's, so `astraea_relevance_data.exs` reads both; positives are the union of cores where both prove a problem | Astraea at 60 s: up to about 170 CPU hours for 10 k problems if nothing is solved early (most proofs take seconds); E on the remainder about 10 s each. Array job, 4 slots × 3 GB per task, on `micro` in 1 h chunks or `small` when the opt queue is empty |
+| J1b labels | Astraea release (`bin/astraea -t 60 -p`, the 1-core schedule) only | FOF/TFF/THF problems with rating < 1, outside the manifests (about 10 k FOF/TFF) | Astraea's TSTP proofs name their inputs with `file(Problem, Name)`, so `astraea_relevance_data.exs` reads them unchanged | up to about 170 CPU hours for 10 k problems if every run times out (most proofs take seconds). Array job, 4 slots × 3 GB per task, on `micro` in 1 h chunks or `small` when the opt queue is empty |
 | J1c Mizar | MPTP2078 bushy and chainy, DeepMath | github.com/JUrban/MPTP2078, github.com/JUrban/deepmath | same extractor | download small; GPL-3.0 / CC-BY-SA, needs the user's OK (open decision 4 of the design note) |
 
 The TPTP subset is copied from armix (8.5 GB in all; only the FOF/TFF/THF problems and their includes go to scratch), as was done for the THF train split.
 
-Why Astraea first and E second:
-- **Same calculus.** Labels should say which axioms *Astraea* can use. In Entry 021, 358 of 1651 E cores timed out when Astraea re-proved them: an E core is not always an Astraea-usable core.
-- **State data.** Only Astraea runs give the in-loop data (given clauses, ancestor axioms) once the trace extension is approved. E gives only the final proof.
-- **Checked and Elixir-first.** Every Astraea proof passes the LCF ProofChecker, and no external tool is needed.
-- **Strength.** At 1 core 60 s Astraea solves 204/300 of Dev (opt12); E-HO solved 172 at 10 s, a different budget. Astraea has never been measured on FOF/TFF, so its FOF yield is unknown until J1b runs.
-- **E stays for the problems Astraea cannot prove.** Those are the ones where guidance should help most, and training only on what the prover already solves biases the data towards easy cases. E's cores there are labels, and the existing reconstruction pipeline (`External.Reconstruct`) turns them into Astraea traces where Astraea can re-prove the core.
+Labels come from Astraea only (user decision, 2026-12-13):
+- **Same calculus.** Labels should say which axioms *Astraea* can use. In Entry 021, 358 of 1651 E cores timed out when Astraea re-proved them.
+- **State data.** Only Astraea runs give the in-loop data (given clauses, ancestor axioms) once the trace extension is approved.
+- **Checked and Elixir-first.** Every proof passes the LCF ProofChecker; no external prover in the pipeline.
+- **Cost of the choice:** problems Astraea cannot prove give no labels, and those are where guidance should help most. So the gap to E is closed first (J0), and later DAgger-style rounds (train, re-run Astraea with the model, add the new proofs) widen the set.
+
+### J0 Prerequisite: close the gap to E
+
+A separate thread (branch `astraea-e-gap`) ranks what to fix in Astraea to close the gap to E on Dev/CASC THF, and measures Astraea vs E yield on a FOF/TFF sample. J1b starts after that, with the build that includes its fixes, and its FOF/TFF yield numbers set the J1b problem list and budget.
 
 ### J2 Student variants (CPU, EXLA)
 
@@ -106,8 +109,9 @@ Only if a variant passes J4. Use 1 of the design note (static ranking replaces t
 
 | Week | Work | Compute |
 |---|---|---|
+| 0 | J0 gap work (separate thread) | its own budget |
 | 1 | environment, J1a views, J2 A-C with 5-fold CV | < 1 node-day CPU |
-| 1-2 | J1b Astraea then E labels, J2 D-E | up to about 200 CPU h + 1 node-day |
+| 1-2 | J1b Astraea labels, J2 D-E | up to about 170 CPU h + 1 node-day |
 | 2 | J3 T1 teacher and variant F | a few GPU-hours on 1080 Ti |
 | 3 | J4 decision; J5 only with go-ahead | Dev run via flame_bench, coordinated |
 
