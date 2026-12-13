@@ -65,7 +65,7 @@ A separate thread (branch `astraea-e-gap`) ranks what to fix in Astraea to close
 
 The 74 E-only problems (40 triaged so far) are mostly premise selection in large FOF theories (7k-12k axioms; with E's core most are proved at once), then the clause limits of the main strategies (`max_clause_weight` 60, `max_clause_lits` 8), then equational FO search (REL, LAT, KLE, RNG).
 
-Consequence: with Astraea-only labels the problems a relevance model should help most (large FOF theories) produce no labels in round 0. This is the case for DAgger rounds: train on the ~3 500 Astraea proofs, use the model as Astraea's premise ranker on the unsolved large-theory problems, add the new proofs, retrain. Round 1 is the first real end-to-end test of the model, and it uses no E data. The THF train-split yield (600 problems, Astraea vs E-HO) is still running in J0.
+Consequence: with Astraea-only labels the problems a relevance model should help most (large FOF theories) produce no labels in round 0. This is the case for DAgger rounds: train on the ~3 500 Astraea proofs, use the model as Astraea's premise ranker on the unsolved large-theory problems, add the new proofs, retrain. Round 1 is the first real end-to-end test of the model, and it uses no E data. Before round 1, a cheap round 0b recovers some of these without any model: retry the unsolved large-theory problems with Astraea restricted to the top N axioms of SInE and of MePo (N = 16, 32, 64; same budget split across the slices). The proofs are still Astraea's own, so they are valid labels. The THF train-split yield (600 problems, Astraea vs E-HO) is still running in J0.
 
 J1b starts with the build that includes J0's fixes.
 
