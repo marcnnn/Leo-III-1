@@ -23,6 +23,7 @@ defmodule Astraea.Relevance.BiEncoder do
 
   @anon Features.anon_buckets()
   @feat Features.anon_buckets() + Features.name_buckets()
+  @score_chunk 2048
   @pos_slots 8
 
   # ---------------------------------------------------------------------------
@@ -278,16 +279,32 @@ defmodule Astraea.Relevance.BiEncoder do
   def score_fun(params, names?) do
     sc = Nx.Defn.jit(&scores/4)
 
+    # Device buffers (EXLA) are freed only when their small references are
+    # garbage collected, which in a long loop over large problems happens too
+    # late (the login node killed a ranking run at 8.9 GB). So each chunk's
+    # buffers are released explicitly and each problem is scored in its own
+    # short-lived process.
     fn r, used_idx ->
-      g = dense([row(r.conj, names?)])
-      u = dense([mean_rows(Enum.map(used_idx, &row(elem(r.axioms, &1), names?)))])
+      Task.async(fn ->
+        g = dense([row(r.conj, names?)])
+        u = dense([mean_rows(Enum.map(used_idx, &row(elem(r.axioms, &1), names?)))])
 
-      r.axioms
-      |> Tuple.to_list()
-      |> Enum.chunk_every(2048)
-      |> Enum.flat_map(fn chunk ->
-        params |> sc.(g, u, dense(Enum.map(chunk, &row(&1, names?)))) |> Nx.to_flat_list()
+        # Every chunk is padded to the same shape: one compiled program for all
+        # problems instead of one per distinct last-chunk size.
+        r.axioms
+        |> Tuple.to_list()
+        |> Enum.chunk_every(@score_chunk)
+        |> Enum.flat_map(fn chunk ->
+          n = length(chunk)
+          x = dense(Enum.map(chunk, &row(&1, names?)) ++ List.duplicate([], @score_chunk - n))
+          s = sc.(params, g, u, x)
+          out = s |> Nx.to_flat_list() |> Enum.take(n)
+          Nx.backend_deallocate(x)
+          Nx.backend_deallocate(s)
+          out
+        end)
       end)
+      |> Task.await(:infinity)
     end
   end
 end

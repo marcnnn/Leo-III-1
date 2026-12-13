@@ -33,7 +33,19 @@ changed, the measured effect and the commit. Benchmark claims follow
   saturated slice is never reported as CounterSatisfiable),
   `astraea_bootstrap_train.exs` (bi-encoder on the used sets, core + m check,
   rankings for the next round), `scripts/bootstrap/relnn_job.sbatch` (allegro micro
-  arrays), and the pilot lists in `benchmarks/manifests/relevance_bootstrap_pilot_*`.
+  arrays), and the pilot lists in `benchmarks/manifests/relevance_bootstrap_pilot_*`
+  (`4bbbcbc9`).
+- `scripts/bootstrap/relnn_train.sbatch`: trains a round's ranker on allegro
+  `gpushort` (CPU EXLA; the login node kills processes after 600 CPU seconds).
+
+### Fixed
+- Bootstrap jobs: one release process per problem reading `/dev/null` (the release
+  ate the chunk list from stdin, so each task proved one problem; a problem over the
+  2 GB micro cap now loses only itself), saturated slices recorded as
+  `slice_saturated`, labels are the smallest used set per problem with at most 64
+  axioms (a `cnf` step in the CSR115 proofs cites about 1 000 inputs).
+- `BiEncoder.score_fun/2`: fixed-shape chunks and one process per problem, so EXLA
+  compiles once and frees device buffers.
 
 ### Documentation
 - `Notes/neural_relevance_design.md`: encoder, state query, training targets, in-loop

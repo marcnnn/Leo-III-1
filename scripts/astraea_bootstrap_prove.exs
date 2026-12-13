@@ -135,7 +135,8 @@ job = fn name ->
         other ->
           status =
             cond do
-              keep != nil and match?({s, _} when s in [:counter_satisfiable, :satisfiable], other) ->
+              keep != nil and is_tuple(other) and
+                  elem(other, 0) in [:counter_satisfiable, :satisfiable, :saturated] ->
                 "slice_saturated"
 
               is_tuple(other) ->

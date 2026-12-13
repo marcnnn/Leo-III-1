@@ -12,8 +12,8 @@
 #SBATCH --nice=1000
 #SBATCH -J relnn_boot
 #SBATCH -o /data/scratch/marcni/relnn/boot/logs/%x_%A_%a.log
-set -euo pipefail
-export LC_ALL=C
+set -uo pipefail
+export LC_ALL=C ELIXIR_ERL_OPTIONS="+fnu"
 R=/data/scratch/marcni/relnn
 B=$R/boot
 REL=$R/tools/astraea_opt12b/bin/astraea_release
@@ -25,14 +25,25 @@ CHUNK=$B/chunks/${SLURM_ARRAY_JOB_ID:-local}_$ID.txt
 awk -v n=$NT -v i=$ID 'NR%n==i' $LIST > $CHUNK
 cd $R/repo/astraea
 REQ='for f <- ~w(features baselines), do: Code.require_file("lib/astraea/relevance/#{f}.ex")'
-case $STEP in
-  prepare)
-    $REL eval "$REQ; System.argv([\"--list\", \"$CHUNK\", \"--out\", \"$B/prep\"]); Code.eval_file(\"../scripts/astraea_bootstrap_prepare.exs\")"
-    ;;
-  prove)
-    SOURCE=$3; TAG=$4; BUDGET=$5; RANK=${6:-}
-    EXTRA=""; [ -n "$RANK" ] && EXTRA=", \"--rank\", \"$RANK\""
-    KS=${KS:-8,16,32,64,u64}
-    $REL eval "$REQ; System.argv([\"--list\", \"$CHUNK\", \"--prep\", \"$B/prep\", \"--source\", \"$SOURCE\", \"--ks\", \"$KS\", \"--budget\", \"$BUDGET\", \"--tag\", \"$TAG\", \"--minimize\", \"--out\", \"$B/res/$TAG/$ID.jsonl\"$EXTRA]); Code.eval_file(\"../scripts/astraea_bootstrap_prove.exs\")"
-    ;;
-esac
+# One release process per problem: a problem that exceeds the 2 GB cap is killed
+# alone (status "crashed") and the rest of the chunk still runs. Every release
+# call reads /dev/null, or it would eat the chunk list.
+ONE=$B/chunks/${SLURM_ARRAY_JOB_ID:-local}_${ID}_one.txt
+while read -r P; do
+  echo "$P" > $ONE
+  case $STEP in
+    prepare)
+      $REL eval "$REQ; System.argv([\"--list\", \"$ONE\", \"--out\", \"$B/prep\"]); Code.eval_file(\"../scripts/astraea_bootstrap_prepare.exs\")" < /dev/null \
+        || echo "$P" >> $B/prep_failed.txt
+      ;;
+    prove)
+      SOURCE=$3; TAG=$4; BUDGET=$5; RANK=${6:-}
+      EXTRA=""; [ -n "$RANK" ] && EXTRA=", \"--rank\", \"$RANK\""
+      KS=${KS:-8,16,32,64,u64}
+      OUT=$B/res/$TAG/$ID.jsonl; mkdir -p $B/res/$TAG
+      [ -f $B/prep/$P.etf ] || { echo "{\"problem\":\"$P\",\"tag\":\"$TAG\",\"source\":\"$SOURCE\",\"status\":\"no_prep\"}" >> $OUT; continue; }
+      $REL eval "$REQ; System.argv([\"--list\", \"$ONE\", \"--prep\", \"$B/prep\", \"--source\", \"$SOURCE\", \"--ks\", \"$KS\", \"--budget\", \"$BUDGET\", \"--tag\", \"$TAG\", \"--minimize\", \"--out\", \"$OUT\"$EXTRA]); Code.eval_file(\"../scripts/astraea_bootstrap_prove.exs\")" < /dev/null \
+        || echo "{\"problem\":\"$P\",\"tag\":\"$TAG\",\"source\":\"$SOURCE\",\"status\":\"crashed\"}" >> $OUT
+      ;;
+  esac
+done < $CHUNK

@@ -7,9 +7,9 @@
 #     [--seed 1] [--report r1.md]
 #
 # Labels: for every pool problem with an Astraea proof in the JSON lines under
-# --results (any round, any source), the union of the candidate axioms its
-# proofs used. Test problems are never trained on; the script stops if a test
-# problem has a labelled row. No external prover output is read.
+# --results (any round, any source), the smallest set of candidate axioms one
+# of its proofs used; sets above 64 axioms are dropped. Test problems are never
+# trained on; the script stops if a test problem has a labelled row. No external prover output is read.
 #
 # Before the final model, a check model is trained on 90% of the labelled pool
 # and full coverage within core + 8/20/32 is reported on the other 10% against
@@ -75,11 +75,17 @@ leak =
 if leak != [],
   do: raise("labelled rows for test problems: #{inspect(Enum.map(leak, & &1["problem"]))}")
 
+# Label per problem: the smallest used set over all proofs found. A set larger
+# than @max_used is not a label: some preprocessing steps (a `cnf` step of the
+# CSR115 family) cite about 1000 input axioms, which says nothing about relevance.
+max_used = 64
+
 labels =
   rows
   |> Enum.filter(&(&1["status"] == "proved" and is_list(&1["used"]) and &1["used"] != []))
   |> Enum.group_by(& &1["problem"], &MapSet.new(&1["used"]))
-  |> Map.new(fn {p, sets} -> {p, Enum.reduce(sets, &MapSet.union/2)} end)
+  |> Map.new(fn {p, sets} -> {p, Enum.min_by(sets, &MapSet.size/1)} end)
+  |> Map.reject(fn {_, s} -> MapSet.size(s) > max_used end)
 
 solved = rows |> Enum.filter(&(&1["status"] == "proved")) |> MapSet.new(& &1["problem"])
 
