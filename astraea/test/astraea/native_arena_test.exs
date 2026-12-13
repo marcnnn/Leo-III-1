@@ -288,11 +288,47 @@ defmodule Astraea.NativeArenaTest do
       rep_nat = Native.nif_arena_replace_subterm(nat.native, sn_nat, syms.a, syms.b)
       assert rep_ex == rep_nat
 
-      # 7. Unify.unifiers (FO fast path & Huet fallback)
+      # 7. Unify.unifiers & unifiers_with_constraints (FO fast path & native Huet fallback)
       {_ex, _nf1, u_ex, c_ex} = Unify.unifiers(ex, [{sn_ex, tn_ex}], 100, max_steps: 40, max_depth: 3)
       {_nat, _nf2, u_nat, c_nat} = Unify.unifiers(nat, [{sn_nat, tn_nat}], 100, max_steps: 40, max_depth: 3)
       assert c_ex == c_nat
       assert MapSet.new(u_ex) == MapSet.new(u_nat)
+
+      {ex2, _nf3, uc_ex, dc_ex, cc_ex} =
+        Unify.unifiers_with_constraints(ex, [{sn_ex, tn_ex}], 200,
+          max_steps: 24,
+          max_depth: 2,
+          max_constraints: 2,
+          max_constrained: 2
+        )
+
+      {nat2, _nf4, uc_nat, dc_nat, cc_nat} =
+        Unify.unifiers_with_constraints(nat, [{sn_nat, tn_nat}], 200,
+          max_steps: 24,
+          max_depth: 2,
+          max_constraints: 2,
+          max_constrained: 2
+        )
+
+      assert cc_ex == cc_nat
+
+      canon_sub = fn ar, sub ->
+        Map.new(sub, fn {k, v} -> {k, Arena.canonical_bytes(ar, v)} end)
+      end
+
+      canon_dc = fn ar, list ->
+        MapSet.new(list, fn {sub, ps} ->
+          {canon_sub.(ar, sub),
+           Enum.map(ps, fn {a, b} ->
+             {Arena.canonical_bytes(ar, a), Arena.canonical_bytes(ar, b)}
+           end)}
+        end)
+      end
+
+      assert MapSet.new(uc_ex, &canon_sub.(ex2, &1)) ==
+               MapSet.new(uc_nat, &canon_sub.(nat2, &1))
+
+      assert canon_dc.(ex2, dc_ex) == canon_dc.(nat2, dc_nat)
 
       # 8. to_elixir roundtrip preserves every node, type, and symbol identically
       exported = Arena.to_elixir(nat)
@@ -377,5 +413,113 @@ defmodule Astraea.NativeArenaTest do
     assert {:ok, %{0 => ^a}} = Arena.match_pattern(nat, deep, subbed)
     assert length(Demodulator.redex_positions(nat, subbed)) == 15_002
     assert elem(Subsumption.clause_fv(nat, MapSet.new([{:pos, subbed}])), 0) == 1
+  end
+
+  test "Arena.sync_meta fills Rust-interned type gaps even after Elixir interns a later type" do
+    arena = Arena.new()
+    {arena, a_ty} = Arena.intern_type(arena, {:base, "a"})
+    {arena, c} = Arena.mk_const(arena, "c", a_ty)
+    nat = Arena.to_native(arena)
+
+    # Rust interns `{:arrow, a_ty, a_ty}` internally via mk_lam without updating Elixir's type_table
+    {nat, lam} = Arena.mk_lam(nat, a_ty, c)
+    rust_ty = Arena.type_of(nat, lam)
+    refute Map.has_key?(nat.type_table, rust_ty)
+
+    # Elixir interns a *later* type `{:arrow, :o, rust_ty}`, allocating rust_ty + 1
+    {nat, later_ty} = Arena.intern_type(nat, {:arrow, Arena.ty_o(), rust_ty})
+    assert later_ty == rust_ty + 1
+
+    # sync_meta must STILL backfill the skipped `rust_ty` gap
+    synced = Arena.sync_meta(nat)
+    assert Map.fetch!(synced.type_table, rust_ty) == {:arrow, a_ty, a_ty}
+    assert Map.fetch!(synced.type_table, later_ty) == {:arrow, Arena.ty_o(), rust_ty}
+  end
+
+  test "native Huet unification matches pure Elixir on higher-order imitation, projection, and flex-flex" do
+    ex = Arena.new()
+    {ex, ty_ii} = Arena.intern_type(ex, {:arrow, :i, :i})
+    {ex, ty_iii} = Arena.intern_type(ex, {:arrow, :i, ty_ii})
+    {ex, f_const} = Arena.mk_const(ex, "f", ty_ii)
+    {ex, g_const} = Arena.mk_const(ex, "g", ty_iii)
+    {ex, a} = Arena.mk_const(ex, "a", :i)
+    {ex, b} = Arena.mk_const(ex, "b", :i)
+    {ex, fv_f} = Arena.mk_fvar(ex, 0, ty_ii)
+    {ex, fv_g} = Arena.mk_fvar(ex, 1, ty_ii)
+    {ex, fv_h} = Arena.mk_fvar(ex, 2, ty_iii)
+
+    nat = Arena.to_native(ex)
+
+    # 1. Flex-rigid imitation + projection: F @ a = f @ (f @ a)
+    {ex, fa} = Arena.mk_app(ex, fv_f, a)
+    {nat, fa_n} = Arena.mk_app(nat, fv_f, a)
+    {ex, cfa} = Arena.mk_app(ex, f_const, a)
+    {nat, cfa_n} = Arena.mk_app(nat, f_const, a)
+    {ex, cffa} = Arena.mk_app(ex, f_const, cfa)
+    {nat, cffa_n} = Arena.mk_app(nat, f_const, cfa_n)
+
+    {ex, nf_ex, u_ex, c_ex} = Unify.unifiers(ex, [{fa, cffa}], 50, max_depth: 3, max_unifiers: 4, max_steps: 40)
+    {nat, nf_nat, u_nat, c_nat} = Unify.unifiers(nat, [{fa_n, cffa_n}], 50, max_depth: 3, max_unifiers: 4, max_steps: 40)
+    assert nf_ex == nf_nat
+    assert c_ex == c_nat
+    assert length(u_ex) == length(u_nat)
+    assert length(u_nat) >= 2
+
+    # Verify every native unifier truly unifies fa_n and cffa_n
+    for sub <- u_nat do
+      {nat2, l} = Arena.subst_fvar(nat, fa_n, sub)
+      {_nat2, r} = Arena.subst_fvar(nat2, cffa_n, sub)
+      assert l == r
+    end
+
+    # 2. Non-pattern flex-flex with delayed constraints: F @ a = G @ b
+    {ex, gb} = Arena.mk_app(ex, fv_g, b)
+    {nat, gb_n} = Arena.mk_app(nat, fv_g, b)
+
+    {_ex, _nf1, u1, dc1, cut1} =
+      Unify.unifiers_with_constraints(ex, [{fa, gb}], 100,
+        max_depth: 2,
+        max_unifiers: 2,
+        max_steps: 24,
+        max_constraints: 2,
+        max_constrained: 2
+      )
+
+    {_nat, _nf2, u2, dc2, cut2} =
+      Unify.unifiers_with_constraints(nat, [{fa_n, gb_n}], 100,
+        max_depth: 2,
+        max_unifiers: 2,
+        max_steps: 24,
+        max_constraints: 2,
+        max_constrained: 2
+      )
+
+    assert cut1 == cut2
+    assert length(u1) == length(u2)
+    assert length(dc1) == length(dc2)
+    assert length(dc2) >= 1
+
+    # 3. Binary flex-rigid: H @ a @ b = g @ b @ a
+    {ex, ha} = Arena.mk_app(ex, fv_h, a)
+    {ex, hab} = Arena.mk_app(ex, ha, b)
+    {ex, gb2} = Arena.mk_app(ex, g_const, b)
+    {ex, gba} = Arena.mk_app(ex, gb2, a)
+
+    {nat, ha_n} = Arena.mk_app(nat, fv_h, a)
+    {nat, hab_n} = Arena.mk_app(nat, ha_n, b)
+    {nat, gb2_n} = Arena.mk_app(nat, g_const, b)
+    {nat, gba_n} = Arena.mk_app(nat, gb2_n, a)
+
+    {_ex, _nf3, u3, cut3} = Unify.unifiers(ex, [{hab, gba}], 200, max_depth: 3, max_unifiers: 4, max_steps: 40)
+    {nat, _nf4, u4, cut4} = Unify.unifiers(nat, [{hab_n, gba_n}], 200, max_depth: 3, max_unifiers: 4, max_steps: 40)
+    assert cut3 == cut4
+    assert length(u3) == length(u4)
+    assert length(u4) >= 1
+
+    for sub <- u4 do
+      {nat2, l} = Arena.subst_fvar(nat, hab_n, sub)
+      {_nat2, r} = Arena.subst_fvar(nat2, gba_n, sub)
+      assert l == r
+    end
   end
 end

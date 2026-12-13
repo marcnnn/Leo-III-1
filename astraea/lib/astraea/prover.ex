@@ -2707,6 +2707,12 @@ defmodule Astraea.Prover do
   # Threads `fun` over `enum`, collecting derived items until one call proves `$false`.
   # Past the deadline it stops early: a single given clause can have thousands of
   # inferences, and the loop only checks the deadline between given clauses.
+  defp each_inference(%__MODULE__{} = state, [], _fun), do: {:cont, state, []}
+
+  defp each_inference(%__MODULE__{} = state, list, fun) when is_list(list) do
+    each_inference_list(list, state, fun, [], 0)
+  end
+
   defp each_inference(%__MODULE__{} = state, enum, fun) do
     Enum.reduce_while(enum, {:cont, state, []}, fn x, {:cont, st, acc} ->
       if past_deadline?(st) do
@@ -2714,10 +2720,34 @@ defmodule Astraea.Prover do
       else
         case fun.(st, x) do
           {:proved, _, _} = proved -> {:halt, proved}
+          {:cont, st, []} -> {:cont, {:cont, st, acc}}
+          {:cont, st, [one]} -> {:cont, {:cont, st, [one | acc]}}
           {:cont, st, items} -> {:cont, {:cont, st, items ++ acc}}
         end
       end
     end)
+  end
+
+  defp each_inference_list([], st, _fun, acc, _n), do: {:cont, st, acc}
+
+  defp each_inference_list([x | rest], st, fun, acc, n) do
+    if Bitwise.band(n, 15) == 0 and past_deadline?(st) do
+      {:cont, %{st | discarded_clauses: st.discarded_clauses + 1}, acc}
+    else
+      case fun.(st, x) do
+        {:proved, _, _} = proved ->
+          proved
+
+        {:cont, st2, []} ->
+          each_inference_list(rest, st2, fun, acc, n + 1)
+
+        {:cont, st2, [one]} ->
+          each_inference_list(rest, st2, fun, [one | acc], n + 1)
+
+        {:cont, st2, items} ->
+          each_inference_list(rest, st2, fun, items ++ acc, n + 1)
+      end
+    end
   end
 
   defp past_deadline?(%__MODULE__{guided: nil, deadline_ms: deadline}) when is_integer(deadline),
@@ -5654,8 +5684,8 @@ defmodule Astraea.Prover do
   # A clause derived from a goal clause is a goal clause (the `:goal` priority).
   defp inherit_goal(%__MODULE__{goal_ids: nil} = state, _step, item), do: {state, item}
 
-  defp inherit_goal(%__MODULE__{} = state, step, item) do
-    if Enum.any?(step_parents(step), &MapSet.member?(state.goal_ids, &1)),
+  defp inherit_goal(%__MODULE__{goal_ids: %MapSet{map: gmap}} = state, step, item) do
+    if any_parent_in_map?(step, gmap),
       do: {%{state | goal_ids: MapSet.put(state.goal_ids, item.id)}, Map.put(item, :goal, true)},
       else: {state, item}
   end
@@ -5663,11 +5693,27 @@ defmodule Astraea.Prover do
   # Set of support (Leo-III `PropSOS`): a clause inherits the mark from any premise.
   defp inherit_sos(%__MODULE__{sos: false} = state, _step, _id), do: state
 
-  defp inherit_sos(%__MODULE__{} = state, step, id) do
-    if Enum.any?(step_parents(step), &MapSet.member?(state.sos_ids, &1)),
+  defp inherit_sos(%__MODULE__{sos_ids: %MapSet{map: smap}} = state, step, id) do
+    if any_parent_in_map?(step, smap),
       do: %{state | sos_ids: MapSet.put(state.sos_ids, id)},
       else: state
   end
+
+  @compile {:inline, any_parent_in_map?: 2}
+  defp any_parent_in_map?({:resolve, _id, p1, p2, _lit}, map),
+    do: is_map_key(map, p1) or is_map_key(map, p2)
+
+  defp any_parent_in_map?({:paramod, _id, p1, p2, _eq, _tl, _rl}, map),
+    do: is_map_key(map, p1) or is_map_key(map, p2)
+
+  defp any_parent_in_map?({:subst, _id, p, _s}, map), do: is_map_key(map, p)
+  defp any_parent_in_map?({:refl, _id, _t}, _map), do: false
+  defp any_parent_in_map?({:axiom, _id, _c}, _map), do: false
+  defp any_parent_in_map?({:symm, _id, p}, map), do: is_map_key(map, p)
+  defp any_parent_in_map?({:trans, _id, p1, p2}, map), do: is_map_key(map, p1) or is_map_key(map, p2)
+  defp any_parent_in_map?({:cong, _id, p, _eq, _arg}, map), do: is_map_key(map, p)
+  defp any_parent_in_map?({:func_ext, _id, p, _fv, _ty}, map), do: is_map_key(map, p)
+  defp any_parent_in_map?(step, map), do: Enum.any?(step_parents(step), &is_map_key(map, &1))
 
   defp sos_partner?(%__MODULE__{sos: false}, _given, _other), do: true
 

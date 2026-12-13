@@ -312,7 +312,7 @@ defmodule Astraea.Schedule do
     {strategies, min_slice_ms} =
       case Keyword.fetch(opts, :schedule_strategies) do
         {:ok, strategies} -> {strategies, @min_slice_ms}
-        :error -> default_schedule(timeout_ms, cores)
+        :error -> default_schedule(timeout_ms, cores, length(lowered.axioms))
       end
 
     strategies =
@@ -344,23 +344,44 @@ defmodule Astraea.Schedule do
   # The strategy list and slice unit when none is given: the fitted short sequence
   # for one core and a short limit, the two-phase quick-burst + deep schedule for
   # one core above `@short_limit_ms`, else `strategies/0` in slices of `@min_slice_ms`.
-  defp default_schedule(timeout_ms, 1) when timeout_ms <= @short_limit_ms do
+  defp default_schedule(timeout_ms, 1, _axiom_count) when timeout_ms <= @short_limit_ms do
     names = if timeout_ms < @short_split_ms, do: @short_two, else: @short_six
     wide = Map.new(Portfolio.wide_strategies(18))
     short = for name <- names, do: %{name: name, share: 1, opts: Map.fetch!(wide, name)}
     {short, max(div(timeout_ms, length(short)), 1)}
   end
 
-  defp default_schedule(timeout_ms, 1) when timeout_ms > @short_limit_ms do
-    {long_one_core_strategies(), @min_slice_ms}
+  defp default_schedule(timeout_ms, 1, axiom_count) when timeout_ms > @short_limit_ms do
+    {long_one_core_strategies(axiom_count), @min_slice_ms}
   end
 
-  defp default_schedule(_timeout_ms, _cores), do: {strategies(), @min_slice_ms}
+  defp default_schedule(_timeout_ms, _cores, _axiom_count), do: {strategies(), @min_slice_ms}
 
-  defp long_one_core_strategies do
+  defp long_one_core_strategies(axiom_count) do
     wide = Map.new(Portfolio.wide_strategies(18))
     base_strategies = strategies()
     by_name = Map.new(base_strategies, &{&1.name, &1})
+
+    large_theory? = axiom_count > 60
+    goal_opts = Map.fetch!(wide, :goal_standard)
+
+    sine_burst =
+      if large_theory? do
+        [
+          %{
+            name: :sine_tight_10,
+            share: 0.15,
+            opts: Keyword.put(goal_opts, :sine, "1.0;20;2")
+          },
+          %{
+            name: :sine_med_15,
+            share: 0.15,
+            opts: Keyword.put(goal_opts, :sine, "1.5;60;3")
+          }
+        ]
+      else
+        []
+      end
 
     phase1 =
       for {name, share} <- @long_one_core_phase1 do
@@ -369,13 +390,16 @@ defmodule Astraea.Schedule do
 
     phase2 =
       for {name, share} <- @long_one_core_phase2 do
-        %{Map.fetch!(by_name, name) | share: share}
+        adj_share =
+          if large_theory? and name == :complete_saturation, do: share - 0.30, else: share
+
+        %{Map.fetch!(by_name, name) | share: adj_share}
       end
 
-    used = MapSet.new(Enum.map(phase1 ++ phase2, & &1.name))
+    used = MapSet.new(Enum.map(sine_burst ++ phase1 ++ phase2, & &1.name))
     tail = Enum.reject(base_strategies, &MapSet.member?(used, &1.name))
 
-    phase1 ++ phase2 ++ tail
+    sine_burst ++ phase1 ++ phase2 ++ tail
   end
 
   defp run(_lowered, [], _cores, _deadline, _opts, best), do: finish(best)

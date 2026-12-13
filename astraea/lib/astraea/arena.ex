@@ -302,7 +302,7 @@ defmodule Astraea.Arena do
           arena
           | types: Map.put(arena.types, key, id),
             type_table: Map.put(arena.type_table, id, key),
-            next_type_id: max(arena.next_type_id, id + 1)
+            next_type_id: if(id == arena.next_type_id, do: id + 1, else: arena.next_type_id)
         }
 
         {arena, id}
@@ -347,7 +347,7 @@ defmodule Astraea.Arena do
           arena
           | types: Map.put(arena.types, key, id),
             type_table: Map.put(arena.type_table, id, key),
-            next_type_id: max(arena.next_type_id, id + 1)
+            next_type_id: if(id == arena.next_type_id, do: id + 1, else: arena.next_type_id)
         }
 
         {arena, id}
@@ -480,7 +480,8 @@ defmodule Astraea.Arena do
           arena
           | symbols: Map.put(arena.symbols, name, sym_id),
             symbol_names: Map.put(arena.symbol_names, sym_id, name),
-            next_symbol_id: max(arena.next_symbol_id, sym_id + 1)
+            next_symbol_id:
+              if(sym_id == arena.next_symbol_id, do: sym_id + 1, else: arena.next_symbol_id)
         }
 
         {arena, sym_id}

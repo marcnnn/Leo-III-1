@@ -205,6 +205,21 @@ defmodule Astraea.Native do
   def nif_arena_fo_unify(_arena_ref, _pairs),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def nif_arena_unify(_arena_ref, _pairs, _next_fvar, _max_depth, _max_unifiers, _max_steps),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_unify_with_constraints(
+        _arena_ref,
+        _pairs,
+        _next_fvar,
+        _max_depth,
+        _max_unifiers,
+        _max_steps,
+        _max_constraints,
+        _max_constrained
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+
   def nif_arena_subsumes(_arena_ref, _c_lits, _d_lits),
     do: :erlang.nif_error(:nif_not_loaded)
 

@@ -99,28 +99,28 @@ impl Hasher for FxHasher {
     }
 }
 
-type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 const NODE_BYTES: usize = 12;
 
-const TY_O: u16 = 0;
-const TY_I: u16 = 1;
+pub(crate) const TY_O: u16 = 0;
+pub(crate) const TY_I: u16 = 1;
 
-const TAG_CONST: u8 = 1;
-const TAG_BVAR: u8 = 2;
-const TAG_FVAR: u8 = 3;
-const TAG_APP: u8 = 4;
-const TAG_LAM: u8 = 5;
-const TAG_EQ: u8 = 6;
-const TAG_NOT: u8 = 7;
-const TAG_OR: u8 = 8;
-const TAG_FORALL: u8 = 9;
-const TAG_SKOLEM: u8 = 10;
-const TAG_COMB: u8 = 11;
+pub(crate) const TAG_CONST: u8 = 1;
+pub(crate) const TAG_BVAR: u8 = 2;
+pub(crate) const TAG_FVAR: u8 = 3;
+pub(crate) const TAG_APP: u8 = 4;
+pub(crate) const TAG_LAM: u8 = 5;
+pub(crate) const TAG_EQ: u8 = 6;
+pub(crate) const TAG_NOT: u8 = 7;
+pub(crate) const TAG_OR: u8 = 8;
+pub(crate) const TAG_FORALL: u8 = 9;
+pub(crate) const TAG_SKOLEM: u8 = 10;
+pub(crate) const TAG_COMB: u8 = 11;
 
-const FLAG_HAS_BVAR: u8 = 0x01;
-const FLAG_HAS_FVAR: u8 = 0x02;
+pub(crate) const FLAG_HAS_BVAR: u8 = 0x01;
+pub(crate) const FLAG_HAS_FVAR: u8 = 0x02;
 #[allow(dead_code)]
 const FLAG_HAS_SKOLEM: u8 = 0x04;
 const FLAG_LOW_MASK: u8 = 0x07;
@@ -2904,7 +2904,7 @@ fn decode_u32_pairs(term: Term) -> NifResult<Vec<(u32, u32)>> {
     Ok(out)
 }
 
-fn encode_u32_map<'a>(env: Env<'a>, pairs: &[(u32, u32)]) -> NifResult<Term<'a>> {
+pub(crate) fn encode_u32_map<'a>(env: Env<'a>, pairs: &[(u32, u32)]) -> NifResult<Term<'a>> {
     let keys: Vec<Term<'a>> = pairs.iter().map(|&(k, _)| k.encode(env)).collect();
     let vals: Vec<Term<'a>> = pairs.iter().map(|&(_, v)| v.encode(env)).collect();
     Term::map_from_arrays(env, &keys, &vals)

@@ -69,7 +69,25 @@ defmodule Astraea.Calculus.Unify do
   the returned counter is past every fresh variable used in a returned unifier.
   """
   @spec unifiers(Arena.t(), [pair()], non_neg_integer(), keyword()) :: result()
-  def unifiers(%Arena{} = arena, pairs, next_fvar, opts \\ []) do
+  def unifiers(arena, pairs, next_fvar, opts \\ [])
+
+  def unifiers(%Arena{native: ref} = arena, pairs, next_fvar, opts) when not is_nil(ref) do
+    opts = parse_opts(opts)
+
+    {nf, substs, cutoffs} =
+      Astraea.Native.nif_arena_unify(
+        ref,
+        pairs,
+        next_fvar,
+        opts.max_depth,
+        opts.max_unifiers,
+        opts.max_steps
+      )
+
+    {arena, nf, substs, cutoffs}
+  end
+
+  def unifiers(%Arena{} = arena, pairs, next_fvar, opts) do
     if fo_eligible_opts?(opts) do
       case pairs do
         [] ->
@@ -104,7 +122,28 @@ defmodule Astraea.Calculus.Unify do
   """
   @spec unifiers_with_constraints(Arena.t(), [pair()], non_neg_integer(), keyword()) ::
           constrained_result()
-  def unifiers_with_constraints(%Arena{} = arena, pairs, next_fvar, opts \\ []) do
+  def unifiers_with_constraints(arena, pairs, next_fvar, opts \\ [])
+
+  def unifiers_with_constraints(%Arena{native: ref} = arena, pairs, next_fvar, opts)
+      when not is_nil(ref) do
+    opts = parse_constrained_opts(opts)
+
+    {nf, substs, constraints, cutoffs} =
+      Astraea.Native.nif_arena_unify_with_constraints(
+        ref,
+        pairs,
+        next_fvar,
+        opts.max_depth,
+        opts.max_unifiers,
+        opts.max_steps,
+        opts.max_constraints,
+        opts.max_constrained
+      )
+
+    {arena, nf, substs, constraints, cutoffs}
+  end
+
+  def unifiers_with_constraints(%Arena{} = arena, pairs, next_fvar, opts) do
     if fo_eligible_opts?(opts) do
       case pairs do
         [] ->
@@ -1031,12 +1070,12 @@ defmodule Astraea.Calculus.Unify do
 
       {:rigid, _head, args} ->
         case Arena.get_node(arena, term_id) do
-          {1, _, _, idx, _} ->
-            not Map.has_key?(renaming, idx - depth)
+          {@tag_bvar, _, _, idx, _} ->
+            idx >= depth and not Map.has_key?(renaming, idx - depth)
 
           _ ->
-            Enum.any?(args, fn {arg, _shift} ->
-              rigid_bvar_escape?(arena, arg, renaming, depth)
+            Enum.any?(args, fn {arg, shift} ->
+              rigid_bvar_escape?(arena, arg, renaming, depth + shift)
             end)
         end
 
