@@ -376,9 +376,17 @@ defmodule Astraea.CalculusTest do
     thf(thm, conjecture, (((p @ a) & (p @ b)) => (p @ (a & b)))).
     """
 
-    assert {:proved, steps, _} = Prover.prove_string(src, timeout_ms: 2_000)
+    assert {:proved, steps, _} =
+             Prover.prove_string(src, timeout_ms: 2_000, constraint_resolution: false)
+
     assert :paramod in kinds(steps)
-    assert {:saturated, _} = Prover.prove_string(src, timeout_ms: 2_000, bool_hoist: false)
+
+    assert {:saturated, _} =
+             Prover.prove_string(src,
+               timeout_ms: 2_000,
+               bool_hoist: false,
+               constraint_resolution: false
+             )
   end
 
   test "constraint resolution keeps functional disagreements (SYO026^1)" do
@@ -841,5 +849,724 @@ defmodule Astraea.CalculusTest do
     clauses = [MapSet.new([{:pos, eq_fg}]), MapSet.new([{:neg, eq_faga}])]
     assert {:proved, steps, _} = Prover.prove_clauses(arena, clauses, timeout_ms: 2_000)
     assert length(steps) > 0
+  end
+
+  # ---------------------------------------------------------------------------
+  # Differential soundness: FO fast path vs full Huet pre-unification
+  # ---------------------------------------------------------------------------
+
+  defp canonical_term(arena, id) do
+    case Arena.get_node(arena, id) do
+      {1, _, ty, sym, _} -> {:const, ty, sym}
+      {2, _, ty, idx, _} -> {:bvar, ty, idx}
+      {3, _, ty, var, _} -> {:fvar, ty, var}
+      {4, _, ty, l, r} -> {:app, ty, canonical_term(arena, l), canonical_term(arena, r)}
+      {5, _, ty, dom, body} -> {:lam, ty, dom, canonical_term(arena, body)}
+      {6, _, ty, l, r} -> {:eq, ty, canonical_term(arena, l), canonical_term(arena, r)}
+      {7, _, ty, l, _} -> {:not, ty, canonical_term(arena, l)}
+      {8, _, ty, l, r} -> {:or, ty, canonical_term(arena, l), canonical_term(arena, r)}
+      {9, _, ty, dom, body} -> {:forall, ty, dom, canonical_term(arena, body)}
+      {10, _, ty, l, r} -> {:skolem, ty, l, r}
+      {11, _, ty, l, r} -> {:comb, ty, l, r}
+    end
+  end
+
+  defp canonical_unifiers(arena, unifiers) do
+    Enum.map(unifiers, fn subst ->
+      Map.new(subst, fn {k, v} -> {k, canonical_term(arena, v)} end)
+    end)
+  end
+
+  defp assert_same_as_huet(arena, pairs, next_fvar \\ 100, opts \\ []) do
+    {a1, nf1, u1, cut1} = Unify.unifiers(arena, pairs, next_fvar, opts)
+    {a2, nf2, u2, cut2} = Unify.huet_unifiers(arena, pairs, next_fvar, opts)
+    assert nf1 == nf2
+    assert cut1 == cut2
+    assert canonical_unifiers(a1, u1) == canonical_unifiers(a2, u2)
+  end
+
+  defp ho_signature do
+    arena = Arena.new()
+    {arena, ii} = Arena.intern_type(arena, {:arrow, :i, :i})
+    {arena, iii} = Arena.intern_type(arena, {:arrow, :i, ii})
+    {arena, io} = Arena.intern_type(arena, {:arrow, :i, :o})
+    {arena, io_io} = Arena.intern_type(arena, {:arrow, io, io})
+    {arena, io_io_io} = Arena.intern_type(arena, {:arrow, io, io_io})
+    {arena, i_io} = Arena.intern_type(arena, {:arrow, :i, io})
+    {arena, io_i} = Arena.intern_type(arena, {:arrow, io, :i})
+    {arena, io_o} = Arena.intern_type(arena, {:arrow, io, :o})
+    {arena, io_io_o} = Arena.intern_type(arena, {:arrow, io, io_o})
+
+    {arena, a} = Arena.mk_const(arena, "a", :i)
+    {arena, b} = Arena.mk_const(arena, "b", :i)
+    {arena, f} = Arena.mk_const(arena, "f", ii)
+    {arena, g} = Arena.mk_const(arena, "g", iii)
+    {arena, s1} = Arena.mk_const(arena, "s1", io)
+    {arena, s2} = Arena.mk_const(arena, "s2", io)
+    {arena, union} = Arena.mk_const(arena, "union", io_io_io)
+    {arena, sing} = Arena.mk_const(arena, "sing", i_io)
+    {arena, sel} = Arena.mk_const(arena, "sel", io_i)
+    {arena, prop} = Arena.mk_const(arena, "prop", io_o)
+    {arena, subset} = Arena.mk_const(arena, "subset", io_io_o)
+    {arena, q} = Arena.mk_const(arena, "q", :o)
+
+    {arena, x} = Arena.mk_fvar(arena, 1, :i)
+    {arena, y} = Arena.mk_fvar(arena, 2, :i)
+    {arena, ff} = Arena.mk_fvar(arena, 3, ii)
+    {arena, gg} = Arena.mk_fvar(arena, 4, ii)
+    {arena, hh} = Arena.mk_fvar(arena, 5, iii)
+    {arena, set_a} = Arena.mk_fvar(arena, 10, io)
+    {arena, set_b} = Arena.mk_fvar(arena, 11, io)
+    {arena, set_op} = Arena.mk_fvar(arena, 12, io_io)
+    {arena, p_var} = Arena.mk_fvar(arena, 13, :o)
+
+    {arena,
+     %{
+       a: a,
+       b: b,
+       f: f,
+       g: g,
+       s1: s1,
+       s2: s2,
+       union: union,
+       sing: sing,
+       sel: sel,
+       prop: prop,
+       subset: subset,
+       q: q,
+       x: x,
+       y: y,
+       F: ff,
+       G: gg,
+       H: hh,
+       A: set_a,
+       B: set_b,
+       U: set_op,
+       P: p_var,
+       ii: ii,
+       io: io
+     }}
+  end
+
+  defp ho_i_spec(0), do: member_of([:a, :b, :x, :y])
+
+  defp ho_i_spec(depth) do
+    sub_i = ho_i_spec(depth - 1)
+    sub_set = ho_set_spec(depth - 1)
+
+    frequency([
+      {3, member_of([:a, :b, :x, :y])},
+      {2, tuple({constant(:f), sub_i})},
+      {2, tuple({constant(:g), sub_i, sub_i})},
+      {2, tuple({constant(:F), sub_i})},
+      {1, tuple({constant(:G), sub_i})},
+      {1, tuple({constant(:H), sub_i, sub_i})},
+      {2, tuple({constant(:sel), sub_set})}
+    ])
+  end
+
+  defp ho_set_spec(0), do: member_of([:s1, :s2, :A, :B])
+
+  defp ho_set_spec(depth) do
+    sub_i = ho_i_spec(depth - 1)
+    sub_set = ho_set_spec(depth - 1)
+
+    frequency([
+      {3, member_of([:s1, :s2, :A, :B])},
+      {3, tuple({constant(:union), sub_set, sub_set})},
+      {2, tuple({constant(:sing), sub_i})},
+      {2, tuple({constant(:U), sub_set})},
+      {1, tuple({constant(:lam_eq), sub_i})}
+    ])
+  end
+
+  defp ho_ii_spec(0), do: member_of([:f, :F, :G])
+
+  defp ho_ii_spec(depth) do
+    sub_i = ho_i_spec(depth - 1)
+
+    frequency([
+      {3, member_of([:f, :F, :G])},
+      {2, tuple({constant(:g_part), sub_i})},
+      {2, tuple({constant(:H_part), sub_i})},
+      {1, tuple({constant(:lam_g), sub_i})},
+      {1, tuple({constant(:lam_const_i), sub_i})}
+    ])
+  end
+
+  defp ho_o_spec(0), do: member_of([:q, :P])
+
+  defp ho_o_spec(depth) do
+    sub_i = ho_i_spec(depth - 1)
+    sub_set = ho_set_spec(depth - 1)
+    sub_o = ho_o_spec(depth - 1)
+
+    frequency([
+      {2, member_of([:q, :P])},
+      {3, tuple({constant(:prop), sub_set})},
+      {3, tuple({constant(:subset), sub_set, sub_set})},
+      {2, tuple({constant(:set_app), sub_set, sub_i})},
+      {1, tuple({constant(:not_o), sub_o})}
+    ])
+  end
+
+  defp ho_pair_spec do
+    one_of([
+      tuple({ho_i_spec(2), ho_i_spec(2)}),
+      tuple({ho_set_spec(2), ho_set_spec(2)}),
+      tuple({ho_ii_spec(2), ho_ii_spec(2)}),
+      tuple({ho_o_spec(2), ho_o_spec(2)})
+    ])
+  end
+
+  defp build_ho(arena, sig, leaf) when is_atom(leaf), do: {arena, Map.fetch!(sig, leaf)}
+
+  defp build_ho(arena, sig, {:g, l, r}) do
+    {arena, tl} = build_ho(arena, sig, l)
+    {arena, tr} = build_ho(arena, sig, r)
+    {arena, gl} = Arena.mk_app(arena, sig.g, tl)
+    Arena.mk_app(arena, gl, tr)
+  end
+
+  defp build_ho(arena, sig, {:H, l, r}) do
+    {arena, tl} = build_ho(arena, sig, l)
+    {arena, tr} = build_ho(arena, sig, r)
+    {arena, hl} = Arena.mk_app(arena, sig[:H], tl)
+    Arena.mk_app(arena, hl, tr)
+  end
+
+  defp build_ho(arena, sig, {:union, l, r}) do
+    {arena, tl} = build_ho(arena, sig, l)
+    {arena, tr} = build_ho(arena, sig, r)
+    {arena, ul} = Arena.mk_app(arena, sig.union, tl)
+    Arena.mk_app(arena, ul, tr)
+  end
+
+  defp build_ho(arena, sig, {:subset, l, r}) do
+    {arena, tl} = build_ho(arena, sig, l)
+    {arena, tr} = build_ho(arena, sig, r)
+    {arena, sl} = Arena.mk_app(arena, sig.subset, tl)
+    Arena.mk_app(arena, sl, tr)
+  end
+
+  defp build_ho(arena, sig, {:set_app, s_spec, i_spec}) do
+    {arena, s} = build_ho(arena, sig, s_spec)
+    {arena, i} = build_ho(arena, sig, i_spec)
+    {arena, app} = Arena.mk_app(arena, s, i)
+    Arena.beta_eta_norm(arena, app)
+  end
+
+  defp build_ho(arena, sig, {:g_part, arg}) do
+    {arena, t} = build_ho(arena, sig, arg)
+    Arena.mk_app(arena, sig.g, t)
+  end
+
+  defp build_ho(arena, sig, {:H_part, arg}) do
+    {arena, t} = build_ho(arena, sig, arg)
+    Arena.mk_app(arena, sig[:H], t)
+  end
+
+  defp build_ho(arena, sig, {:lam_eq, arg}) do
+    {arena, t} = build_ho(arena, sig, arg)
+    {arena, b0} = Arena.mk_bvar(arena, 0, :i)
+    {arena, eq} = Arena.mk_eq(arena, b0, t)
+    Arena.mk_lam(arena, :i, eq)
+  end
+
+  defp build_ho(arena, sig, {:lam_g, arg}) do
+    {arena, t} = build_ho(arena, sig, arg)
+    {arena, b0} = Arena.mk_bvar(arena, 0, :i)
+    {arena, gb0} = Arena.mk_app(arena, sig.g, b0)
+    {arena, body} = Arena.mk_app(arena, gb0, t)
+    Arena.mk_lam(arena, :i, body)
+  end
+
+  defp build_ho(arena, sig, {:lam_const_i, arg}) do
+    {arena, t} = build_ho(arena, sig, arg)
+    Arena.mk_lam(arena, :i, t)
+  end
+
+  defp build_ho(arena, sig, {:not_o, arg}) do
+    {arena, t} = build_ho(arena, sig, arg)
+    {arena, n} = Arena.mk_not(arena, t)
+    Arena.beta_eta_norm(arena, n)
+  end
+
+  defp build_ho(arena, sig, {head, arg}) do
+    {arena, t} = build_ho(arena, sig, arg)
+    Arena.mk_app(arena, Map.fetch!(sig, head), t)
+  end
+
+  property "FO fast path produces exact same unifiers and cutoffs as full Huet" do
+    check all(
+            pair_specs <- list_of(ho_pair_spec(), min_length: 1, max_length: 3),
+            max_runs: 500
+          ) do
+      {arena, sig} = ho_signature()
+
+      {pairs, arena} =
+        Enum.map_reduce(pair_specs, arena, fn {s_spec, t_spec}, ar ->
+          {ar, s} = build_ho(ar, sig, s_spec)
+          {ar, t} = build_ho(ar, sig, t_spec)
+          {{s, t}, ar}
+        end)
+
+      assert_same_as_huet(arena, pairs, 100, max_depth: 3, max_unifiers: 4)
+    end
+  end
+
+  test "FO fast path differential soundness across FO, occurs-check, connectives, and HO cases" do
+    {arena, s} = signature()
+    {arena, z} = Arena.mk_fvar(arena, 5, :i)
+    {arena, fa} = Arena.mk_app(arena, s.f, s.a)
+    {arena, fb} = Arena.mk_app(arena, s.f, s.b)
+    {arena, fx} = Arena.mk_app(arena, s.f, s.x)
+    {arena, fy} = Arena.mk_app(arena, s.f, s.y)
+    {arena, ffx} = Arena.mk_app(arena, s.f, fx)
+    {arena, ga} = Arena.mk_app(arena, s.g, s.a)
+    {arena, gab} = Arena.mk_app(arena, ga, s.b)
+    {arena, gx} = Arena.mk_app(arena, s.g, s.x)
+    {arena, gxa} = Arena.mk_app(arena, gx, s.a)
+    {arena, gy} = Arena.mk_app(arena, s.g, s.y)
+    {arena, gyz} = Arena.mk_app(arena, gy, z)
+    {arena, gxy} = Arena.mk_app(arena, gx, s.y)
+    {arena, g_fx} = Arena.mk_app(arena, s.g, fx)
+    {arena, g_fx_b} = Arena.mk_app(arena, g_fx, s.b)
+
+    # Proposition / connective terms
+    {arena, io} = Arena.intern_type(arena, {:arrow, :i, :o})
+    {arena, p} = Arena.mk_const(arena, "p", io)
+    {arena, q_const} = Arena.mk_const(arena, "q", :o)
+    {arena, px_o} = Arena.mk_fvar(arena, 6, :o)
+    {arena, py_o} = Arena.mk_fvar(arena, 7, :o)
+    {arena, pa} = Arena.mk_app(arena, p, s.a)
+    {arena, pb} = Arena.mk_app(arena, p, s.b)
+    {arena, not_pa} = Arena.mk_not(arena, pa)
+    {arena, not_not_pa} = Arena.mk_not(arena, not_pa)
+    {arena, not_px} = Arena.mk_not(arena, px_o)
+    {arena, or_pa_pb} = Arena.mk_or(arena, pa, pb)
+    {arena, or_px_q} = Arena.mk_or(arena, px_o, q_const)
+    {arena, or_py_px} = Arena.mk_or(arena, py_o, px_o)
+    {arena, truth} = Arena.mk_const(arena, "$true", :o)
+    {arena, eq_ab} = Arena.mk_eq(arena, s.a, s.b)
+    {arena, eq_xy} = Arena.mk_eq(arena, s.x, s.y)
+    {arena, eq_oo} = Arena.mk_eq(arena, pa, pb)
+
+    # Custom base type
+    {arena, nat_ty} = Arena.intern_type(arena, {:base, "nat"})
+    {arena, n0} = Arena.mk_const(arena, "zero", nat_ty)
+    {arena, nx} = Arena.mk_fvar(arena, 8, nat_ty)
+
+    # Higher-order terms (lambdas, quantifiers, flex heads)
+    {arena, b0} = Arena.mk_bvar(arena, 0, :i)
+    {arena, lam_id} = Arena.mk_lam(arena, :i, b0)
+    {arena, lam_const_a} = Arena.mk_lam(arena, :i, s.a)
+    {arena, f_b0} = Arena.mk_app(arena, s.f, b0)
+    {arena, lam_fx} = Arena.mk_lam(arena, :i, f_b0)
+    {arena, redex_a} = Arena.mk_app(arena, lam_id, s.a)
+    {arena, redex_erase_x} = Arena.mk_app(arena, lam_const_a, s.x)
+    {arena, p_b0} = Arena.mk_app(arena, p, b0)
+    {arena, all_p} = Arena.mk_forall(arena, :i, p_b0)
+    {arena, big_f_a} = Arena.mk_app(arena, s[:F], s.a)
+    {arena, big_f_x} = Arena.mk_app(arena, s[:F], s.x)
+    {arena, big_f_y} = Arena.mk_app(arena, s[:F], s.y)
+    {arena, big_g_b} = Arena.mk_app(arena, s[:G], s.b)
+    {arena, ii} = Arena.intern_type(arena, {:arrow, :i, :i})
+    {arena, iii} = Arena.intern_type(arena, {:arrow, :i, ii})
+    {arena, ii_ii} = Arena.intern_type(arena, {:arrow, ii, ii})
+    {arena, big_h} = Arena.mk_fvar(arena, 9, iii)
+    {arena, big_k} = Arena.mk_fvar(arena, 10, ii_ii)
+    {arena, big_ha} = Arena.mk_app(arena, big_h, s.a)
+    {arena, big_hb} = Arena.mk_app(arena, big_h, s.b)
+    {arena, big_kf} = Arena.mk_app(arena, big_k, s[:F])
+    {arena, not_py} = Arena.mk_not(arena, py_o)
+    {arena, gb} = Arena.mk_app(arena, s.g, s.b)
+    {arena, io_io} = Arena.intern_type(arena, {:arrow, io, io})
+    {arena, io_io_io} = Arena.intern_type(arena, {:arrow, io, io_io})
+    {arena, io_io_o} = Arena.intern_type(arena, {:arrow, io, {:arrow, io, :o}})
+    {arena, union_c} = Arena.mk_const(arena, "union", io_io_io)
+    {arena, subset_c} = Arena.mk_const(arena, "subset", io_io_o)
+    {arena, s1_c} = Arena.mk_const(arena, "s1", io)
+    {arena, s2_c} = Arena.mk_const(arena, "s2", io)
+    {arena, set_a} = Arena.mk_fvar(arena, 11, io)
+    {arena, set_b} = Arena.mk_fvar(arena, 12, io)
+    {arena, set_c} = Arena.mk_fvar(arena, 13, io)
+    {arena, u_ab} = Arena.mk_app(arena, union_c, set_a)
+    {arena, u_ab} = Arena.mk_app(arena, u_ab, set_b)
+    {arena, u_12} = Arena.mk_app(arena, union_c, s1_c)
+    {arena, u_12} = Arena.mk_app(arena, u_12, s2_c)
+    {arena, sub_lhs} = Arena.mk_app(arena, subset_c, u_ab)
+    {arena, sub_lhs} = Arena.mk_app(arena, sub_lhs, set_c)
+    {arena, sub_rhs} = Arena.mk_app(arena, subset_c, u_12)
+    {arena, sub_rhs} = Arena.mk_app(arena, sub_rhs, u_12)
+
+    cases = [
+      # Empty and trivial
+      [],
+      [{s.a, s.a}],
+      [{s.x, s.x}],
+      # First-order unifiable (single, chains, shared vars, multi-pair)
+      [{s.x, s.a}],
+      [{s.a, s.x}],
+      [{s.x, s.y}],
+      [{s.y, s.x}],
+      [{s.x, s.y}, {s.y, s.x}],
+      [{s.x, s.y}, {s.y, z}, {z, fa}],
+      [{s.y, s.a}, {s.x, gyz}, {z, s.b}],
+      [{gxy, gab}],
+      [{g_fx_b, gxy}],
+      [{nx, n0}],
+      # Connectives and equations
+      [{eq_xy, eq_ab}],
+      [{eq_ab, eq_oo}],
+      [{not_px, not_pa}],
+      [{or_px_q, or_pa_pb}],
+      [{not_pa, or_pa_pb}],
+      [{px_o, not_not_pa}],
+      [{py_o, truth}, {px_o, or_py_px}],
+      # Rigid clashes and type mismatches
+      [{s.a, s.b}],
+      [{fa, fb}],
+      [{fa, s.a}],
+      [{s.a, fa}],
+      [{fa, gab}],
+      [{s.a, pa}],
+      [{s[:F], s.a}],
+      [{s.a, n0}],
+      # Occurs-check failures (direct & indirect)
+      [{s.x, fx}],
+      [{fx, s.x}],
+      [{s.x, ffx}],
+      [{s.x, s.y}, {s.y, fx}],
+      [{s.y, gxa}, {s.x, fy}],
+      [{px_o, not_px}],
+      [{px_o, or_px_q}],
+      # Higher-order (arrow types, lambdas, quantifiers, flex heads, flex occurs)
+      [{s.f, s[:F]}],
+      [{s[:F], s[:G]}],
+      [{lam_id, s[:F]}],
+      [{lam_id, lam_fx}],
+      [{s.x, redex_a}],
+      [{s.x, redex_erase_x}],
+      [{px_o, all_p}],
+      [{all_p, all_p}],
+      [{big_f_a, fa}],
+      [{fa, big_f_a}],
+      [{big_f_a, s.a}],
+      [{big_f_a, big_g_b}],
+      [{s.x, big_f_a}],
+      [{big_f_a, s.x}],
+      [{s.x, big_f_x}],
+      [{s.x, big_f_y}, {s.y, s.x}],
+      [{s.x, fy}, {s.y, big_f_x}],
+      # Arrow-typed rigid terms, bare arrow variables, bound-head interactions, and SEU-style sets
+      [{ga, gb}],
+      [{ga, s.f}],
+      [{s[:F], ga}, {s[:F], gb}],
+      [{s[:F], gx}, {s[:F], ga}],
+      [{s[:F], gx}, {s.x, big_f_a}],
+      [{s.x, big_f_a}, {s[:F], gx}],
+      [{s[:F], big_ha}],
+      [{big_ha, s[:F]}],
+      [{s[:F], big_ha}, {s[:F], big_hb}],
+      [{s[:F], big_kf}],
+      [{s[:F], s[:G]}, {s[:G], s[:F]}],
+      [{s[:F], s[:G]}, {big_f_a, fb}],
+      [{py_o, not_px}, {px_o, not_py}],
+      [{sub_lhs, sub_rhs}],
+      [{u_12, s1_c}],
+      [{set_a, u_12}, {set_b, set_a}]
+    ]
+
+    for pairs <- cases do
+      assert_same_as_huet(arena, pairs)
+    end
+
+    # Edge-case options (`max_unifiers: 0`, `max_steps: 0`, `max_depth: 0`)
+    for opts <- [[max_unifiers: 0], [max_steps: 0], [max_depth: 0]] do
+      assert_same_as_huet(arena, [], 100, opts)
+      assert_same_as_huet(arena, [{s.x, s.a}], 100, opts)
+      assert_same_as_huet(arena, [{s.a, s.b}], 100, opts)
+      assert_same_as_huet(arena, [{big_f_a, fa}], 100, opts)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Delayed unification (`Unify.unifiers_with_constraints/4`)
+  # ---------------------------------------------------------------------------
+
+  defp rewrite_once(arena, term_id, from_id, to_id) do
+    if term_id == from_id do
+      {arena, to_id}
+    else
+      case Arena.get_node(arena, term_id) do
+        {4, _, _, l, r} ->
+          {arena, l2} = rewrite_once(arena, l, from_id, to_id)
+          {arena, r2} = rewrite_once(arena, r, from_id, to_id)
+          if l2 == l and r2 == r, do: {arena, term_id}, else: Arena.mk_app(arena, l2, r2)
+
+        {6, _, _, l, r} ->
+          {arena, l2} = rewrite_once(arena, l, from_id, to_id)
+          {arena, r2} = rewrite_once(arena, r, from_id, to_id)
+          if l2 == l and r2 == r, do: {arena, term_id}, else: Arena.mk_eq(arena, l2, r2)
+
+        {7, _, _, a, _} ->
+          {arena, a2} = rewrite_once(arena, a, from_id, to_id)
+          if a2 == a, do: {arena, term_id}, else: Arena.mk_not(arena, a2)
+
+        {8, _, _, l, r} ->
+          {arena, l2} = rewrite_once(arena, l, from_id, to_id)
+          {arena, r2} = rewrite_once(arena, r, from_id, to_id)
+          if l2 == l and r2 == r, do: {arena, term_id}, else: Arena.mk_or(arena, l2, r2)
+
+        _ ->
+          {arena, term_id}
+      end
+    end
+  end
+
+  defp rewrite_all(arena, term_id, cpairs), do: rewrite_all(arena, term_id, cpairs, 8)
+
+  defp rewrite_all(arena, term_id, _cpairs, 0), do: {arena, term_id}
+
+  defp rewrite_all(arena, term_id, cpairs, fuel) do
+    {arena, next} =
+      Enum.reduce(cpairs, {arena, term_id}, fn {from_id, to_id}, {ar, cur} ->
+        {ar, cur2} = rewrite_once(ar, cur, from_id, to_id)
+        if cur2 == cur, do: {ar, cur}, else: Arena.beta_eta_norm(ar, cur2)
+      end)
+
+    if next == term_id do
+      {arena, term_id}
+    else
+      rewrite_all(arena, next, cpairs, fuel - 1)
+    end
+  end
+
+  defp assert_sound_constraints(arena, orig_pairs, constraints, max_constraints) do
+    for {partial_subst, cpairs} <- constraints do
+      assert length(cpairs) >= 1 and length(cpairs) <= max_constraints
+
+      for {c_l, c_r} <- cpairs do
+        assert c_l != c_r
+        assert Arena.type_of(arena, c_l) == Arena.type_of(arena, c_r)
+        refute Arena.has_loose_bvar?(arena, c_l, 0)
+        refute Arena.has_loose_bvar?(arena, c_r, 0)
+        refute Terms.fvar?(arena, c_l)
+        refute Terms.fvar?(arena, c_r)
+      end
+
+      for {orig_s, orig_t} <- orig_pairs do
+        {arena, s1} = Arena.subst_fvar(arena, orig_s, partial_subst)
+        {arena, t1} = Arena.subst_fvar(arena, orig_t, partial_subst)
+        {arena, s_rw} = rewrite_all(arena, s1, cpairs)
+        {_arena, t_rw} = rewrite_all(arena, t1, cpairs)
+        assert s_rw == t_rw
+      end
+    end
+  end
+
+  test "unifiers_with_constraints returns no constraints on full success or definite clash" do
+    {arena, s} = signature()
+    {arena, fa} = Arena.mk_app(arena, s.f, s.a)
+    {arena, fb} = Arena.mk_app(arena, s.f, s.b)
+    {arena, big_f_a} = Arena.mk_app(arena, s[:F], s.a)
+
+    # Empty pairs
+    assert {_ar, 100, [%{}], [], 0} = Unify.unifiers_with_constraints(arena, [], 100)
+
+    # First-order success
+    assert {_ar, 100, [%{1 => a_id}], [], 0} =
+             Unify.unifiers_with_constraints(arena, [{s.x, s.a}], 100)
+
+    assert a_id == s.a
+
+    # Higher-order success within depth bound -> no delayed constraints emitted
+    {ar, _nf, unifiers, constraints, _cut} =
+      Unify.unifiers_with_constraints(arena, [{big_f_a, fa}], 100, max_depth: 2)
+
+    assert unifiers != []
+    assert constraints == []
+
+    for subst <- unifiers do
+      {ar, l} = Arena.subst_fvar(ar, big_f_a, subst)
+      {_ar, r} = Arena.subst_fvar(ar, fa, subst)
+      assert l == r
+    end
+
+    # Definite rigid clashes -> no unifiers, no constraints
+    assert {_ar, 100, [], [], 0} = Unify.unifiers_with_constraints(arena, [{s.a, s.b}], 100)
+    assert {_ar, 100, [], [], 0} = Unify.unifiers_with_constraints(arena, [{fa, fb}], 100)
+    assert {_ar, 100, [], [], 0} = Unify.unifiers_with_constraints(arena, [{fa, s.a}], 100)
+  end
+
+  test "unifiers_with_constraints returns sound constrained pairs at depth 0 and depth 1 cutoffs" do
+    {arena, s} = signature()
+    {arena, ii} = Arena.intern_type(arena, {:arrow, :i, :i})
+    {arena, g_unary} = Arena.mk_const(arena, "g1", ii)
+    {arena, h_unary} = Arena.mk_const(arena, "h1", ii)
+    {arena, ha} = Arena.mk_app(arena, h_unary, s.a)
+    {arena, g_ha} = Arena.mk_app(arena, g_unary, ha)
+    {arena, big_f_a} = Arena.mk_app(arena, s[:F], s.a)
+    orig = [{big_f_a, g_ha}]
+
+    # Depth 0 cutoff: returns the exact unsolved flex-rigid pair with empty partial subst
+    {ar0, nf0, unifiers0, constraints0, cut0} =
+      Unify.unifiers_with_constraints(arena, orig, 100, max_depth: 0)
+
+    assert nf0 == 100
+    assert unifiers0 == []
+    assert cut0 == 1
+    assert constraints0 == [{%{}, [{big_f_a, g_ha}]}]
+    assert_sound_constraints(ar0, orig, constraints0, 2)
+
+    # Depth 1 cutoff: imitates `g1` (`F := ^[x]: g1 @ (H1 @ x)`) and leaves `H1 @ a = h1 @ a`
+    {ar1, nf1, unifiers1, constraints1, cut1} =
+      Unify.unifiers_with_constraints(arena, orig, 100, max_depth: 1)
+
+    assert nf1 > 100
+    assert unifiers1 == []
+    assert cut1 >= 1
+    assert [{partial_subst, [{c_l, c_r}]}] = constraints1
+    assert Map.has_key?(partial_subst, 3)
+    assert c_r == ha
+    assert Terms.flex?(ar1, c_l)
+    assert_sound_constraints(ar1, orig, constraints1, 2)
+
+    # Respects `max_constraints` bound when too many disagreements remain
+    {arena, big_f_b} = Arena.mk_app(arena, s[:F], s.b)
+    {arena, hb} = Arena.mk_app(arena, h_unary, s.b)
+    {arena, g_hb} = Arena.mk_app(arena, g_unary, hb)
+    two_pairs = [{big_f_a, g_ha}, {big_f_b, g_hb}]
+
+    {_ar2, _nf2, [], constraints_cap1, _cut2} =
+      Unify.unifiers_with_constraints(arena, two_pairs, 100, max_depth: 0, max_constraints: 1)
+
+    assert constraints_cap1 == []
+
+    {ar2, _nf2, [], constraints_cap2, _cut2} =
+      Unify.unifiers_with_constraints(arena, two_pairs, 100, max_depth: 0, max_constraints: 2)
+
+    assert length(constraints_cap2) == 1
+    assert_sound_constraints(ar2, two_pairs, constraints_cap2, 2)
+  end
+
+  test "unifiers_with_constraints emits flex-flex constraint alongside trivial unifier on non-decomposable flex-flex pairs" do
+    {arena, s} = signature()
+    {arena, big_f_a} = Arena.mk_app(arena, s[:F], s.a)
+    {arena, big_g_b} = Arena.mk_app(arena, s[:G], s.b)
+    orig = [{big_f_a, big_g_b}]
+
+    # Rigid arg clash (`a` vs `b`) forces `non_pattern_flex_flex` into lossy `trivial_flex_flex`.
+    # Must return BOTH the trivial constant-function unifier AND the exact flex-flex constraint.
+    {ar, _nf, unifiers, constraints, cutoffs} =
+      Unify.unifiers_with_constraints(arena, orig, 100)
+
+    assert length(unifiers) == 1
+    assert cutoffs >= 1
+    assert constraints == [{%{}, [{big_f_a, big_g_b}]}]
+    assert_sound_constraints(ar, orig, constraints, 2)
+
+    for subst <- unifiers do
+      {ar, l} = Arena.subst_fvar(ar, big_f_a, subst)
+      {_ar, r} = Arena.subst_fvar(ar, big_g_b, subst)
+      assert l == r
+    end
+
+    # Partial subst (`x := a`) turns `F @ x = G @ b` into a rigid-clash flex-flex pair `F @ a = G @ b`.
+    {arena, big_f_x} = Arena.mk_app(arena, s[:F], s.x)
+    orig_with_subst = [{s.x, s.a}, {big_f_x, big_g_b}]
+
+    {ar_sub, _nf_sub, unifiers_sub, constraints_sub, cutoffs_sub} =
+      Unify.unifiers_with_constraints(arena, orig_with_subst, 100)
+
+    assert length(unifiers_sub) == 1
+    assert cutoffs_sub >= 1
+    assert constraints_sub == [{%{1 => s.a}, [{big_f_a, big_g_b}]}]
+    assert_sound_constraints(ar_sub, orig_with_subst, constraints_sub, 2)
+
+    # Arity/type mismatch (`F : i > i` vs `H : i > i > i`) is also non-decomposable.
+    {arena, ii} = Arena.intern_type(arena, {:arrow, :i, :i})
+    {arena, iii} = Arena.intern_type(arena, {:arrow, :i, ii})
+    {arena, big_h} = Arena.mk_fvar(arena, 5, iii)
+    {arena, big_h_a} = Arena.mk_app(arena, big_h, s.a)
+    {arena, big_h_ab} = Arena.mk_app(arena, big_h_a, s.b)
+    orig_arity = [{big_f_a, big_h_ab}]
+
+    {ar_arity, _nf_arity, unifiers_arity, constraints_arity, cutoffs_arity} =
+      Unify.unifiers_with_constraints(arena, orig_arity, 100)
+
+    assert length(unifiers_arity) == 1
+    assert cutoffs_arity >= 1
+    assert constraints_arity == [{%{}, [{big_f_a, big_h_ab}]}]
+    assert_sound_constraints(ar_arity, orig_arity, constraints_arity, 2)
+  end
+
+  test "unifiers_with_constraints emits no constraints for pattern or decomposable flex-flex pairs" do
+    {arena, s} = signature()
+    {arena, b0} = Arena.mk_bvar(arena, 0, :i)
+    {arena, b1} = Arena.mk_bvar(arena, 1, :i)
+
+    # Pattern flex-flex: `^ [X]: F @ X = ^ [X]: G @ X`
+    {arena, f_b0} = Arena.mk_app(arena, s[:F], b0)
+    {arena, g_b0} = Arena.mk_app(arena, s[:G], b0)
+    {arena, lam_fx} = Arena.mk_lam(arena, :i, f_b0)
+    {arena, lam_gx} = Arena.mk_lam(arena, :i, g_b0)
+
+    {ar_pat, _nf, unifiers_pat, constraints_pat, cut_pat} =
+      Unify.unifiers_with_constraints(arena, [{lam_fx, lam_gx}], 100)
+
+    assert unifiers_pat != []
+    assert constraints_pat == []
+    assert cut_pat == 0
+
+    for subst <- unifiers_pat do
+      {ar_pat, l} = Arena.subst_fvar(ar_pat, lam_fx, subst)
+      {ar_pat, l} = Arena.beta_eta_norm(ar_pat, l)
+      {ar_pat, r} = Arena.subst_fvar(ar_pat, lam_gx, subst)
+      {_ar_pat, r} = Arena.beta_eta_norm(ar_pat, r)
+      assert l == r
+    end
+
+    # Self-head pattern flex-flex (reaches `pattern_flex_flex`):
+    # `^ [X, Y]: H @ X @ Y = ^ [X, Y]: H @ Y @ X`
+    {arena, ii} = Arena.intern_type(arena, {:arrow, :i, :i})
+    {arena, iii} = Arena.intern_type(arena, {:arrow, :i, ii})
+    {arena, big_h} = Arena.mk_fvar(arena, 5, iii)
+    {arena, h_xy} = Arena.mk_app(arena, big_h, b1)
+    {arena, h_xy} = Arena.mk_app(arena, h_xy, b0)
+    {arena, h_yx} = Arena.mk_app(arena, big_h, b0)
+    {arena, h_yx} = Arena.mk_app(arena, h_yx, b1)
+    {arena, lam_h_xy} = Terms.mk_lams(arena, [:i, :i], h_xy)
+    {arena, lam_h_yx} = Terms.mk_lams(arena, [:i, :i], h_yx)
+
+    {ar_self, _nf, unifiers_self, constraints_self, cut_self} =
+      Unify.unifiers_with_constraints(arena, [{lam_h_xy, lam_h_yx}], 100)
+
+    assert unifiers_self != []
+    assert constraints_self == []
+    assert cut_self == 0
+
+    for subst <- unifiers_self do
+      {ar_self, l} = Arena.subst_fvar(ar_self, lam_h_xy, subst)
+      {_ar_self, r} = Arena.subst_fvar(ar_self, lam_h_yx, subst)
+      assert l == r
+    end
+
+    # Decomposable non-pattern flex-flex: `F @ X = G @ Y`
+    {arena, big_f_x} = Arena.mk_app(arena, s[:F], s.x)
+    {arena, big_g_y} = Arena.mk_app(arena, s[:G], s.y)
+
+    {ar_dec, _nf, unifiers_dec, constraints_dec, _cut_dec} =
+      Unify.unifiers_with_constraints(arena, [{big_f_x, big_g_y}], 100)
+
+    assert unifiers_dec != []
+    assert constraints_dec == []
+
+    for subst <- unifiers_dec do
+      {ar_dec, l} = Arena.subst_fvar(ar_dec, big_f_x, subst)
+      {_ar_dec, r} = Arena.subst_fvar(ar_dec, big_g_y, subst)
+      assert l == r
+    end
   end
 end

@@ -14,7 +14,7 @@ defmodule Astraea.Prover do
   - KBO-oriented Superposition / Paramodulation (`:subst` + `:paramod`)
   - Higher-Order Predicate Reflexivity Instantiation (`P := ^ [Z]: (Z = u)`)
   - Forward and backward multiset subsumption (`Astraea.Engine.Subsumption`) behind
-    feature-vector indexes of the active and passive sets (`Astraea.Engine.FVIndex`)
+    a feature-vector index of the active set (`Astraea.Engine.FVIndex`)
 
   The passive set is an `Astraea.Engine.PassiveQueue` with Leo-III style weighted
   round-robin selection. No clause is dropped unless a limit option asks for it, so
@@ -37,6 +37,7 @@ defmodule Astraea.Prover do
 
   alias Astraea.Engine.{
     ClauseModel,
+    Csr,
     Demodulator,
     DiscriminationTree,
     Fragment,
@@ -107,7 +108,9 @@ defmodule Astraea.Prover do
   @tag_or 8
   @tag_forall 9
   @tag_skolem 10
-  @tag_comb 11
+
+  # Node flag matching `Astraea.Arena`
+  @flag_has_fvar 0x02
 
   defstruct arena: nil,
             steps: %{},
@@ -115,10 +118,15 @@ defmodule Astraea.Prover do
             next_fvar_id: 100_000,
             active: [],
             active_by_id: %{},
+            active_by_head: %{},
+            csr?: true,
+            csr_by_head: %{},
+            csr_reductions: 0,
+            active_fvar_ids: MapSet.new(),
             active_index: nil,
             passive: nil,
             passive_index: nil,
-            units: %{},
+            units: DiscriminationTree.new(),
             unit_count: 0,
             rules: DiscriminationTree.new(),
             seen_clauses: MapSet.new(),
@@ -153,6 +161,23 @@ defmodule Astraea.Prover do
             refuted: nil,
             deadline_ms: nil,
             opts: [],
+            ord_opts: %{ordered: false, select: :none, term_ordering: :kbo},
+            demod_opts: [bool_rules: false, term_ordering: :kbo],
+            fingerprints?: true,
+            fingerprint_backend: :auto,
+            paramod_flex?: false,
+            green_targets?: false,
+            flex_resolution: :ground,
+            constraint_resolution?: true,
+            constraint_flex?: false,
+            delayed_unification?: true,
+            delayed_inferences: 0,
+            fluid_sup?: false,
+            fluid_max: 8,
+            unify_bounds: [max_depth: 2, max_unifiers: 2, max_steps: 24],
+            subsumption_method: :matching,
+            no_ord_check: [],
+            lemma_bus?: false,
             cooperate: [],
             coop_interval: 40,
             coop_max_jobs: 1,
@@ -169,6 +194,7 @@ defmodule Astraea.Prover do
             avatar: false,
             sat_solver: nil,
             sat_atom_map: %{},
+            sat_var_by_atom: %{},
             sat_clauses: %{},
             next_sat_var: 1,
             avatar_splits: 0,
@@ -229,17 +255,25 @@ defmodule Astraea.Prover do
 
   @spec prove_lowered(TptpLower.t(), keyword()) :: result()
   def prove_lowered(%TptpLower{} = lowered, opts \\ []) do
-    clausify_opts = clausify_opts(opts)
+    {arena, clauses, info} =
+      case Keyword.fetch(opts, :preclausified) do
+        {:ok, {arena, clauses, info}} ->
+          {arena, clauses, info}
 
-    clausify_opts =
-      if lowered.axiom_counts,
-        do: Keyword.put(clausify_opts, :axiom_counts, lowered.axiom_counts),
-        else: clausify_opts
+        :error ->
+          clausify_opts = clausify_opts(opts)
 
-    {arena, clauses, info} = Clausifier.clausify_with_info(lowered, clausify_opts)
+          clausify_opts =
+            if lowered.axiom_counts,
+              do: Keyword.put(clausify_opts, :axiom_counts, lowered.axiom_counts),
+              else: clausify_opts
+
+          Clausifier.clausify_with_info(lowered, clausify_opts)
+      end
 
     opts =
       opts
+      |> Keyword.delete(:preclausified)
       |> Keyword.put(:sine_filtered, info.axioms_dropped > 0)
       |> Keyword.put(:input_incomplete, input_incomplete(lowered, info))
 
@@ -401,7 +435,8 @@ defmodule Astraea.Prover do
     :standard_sine
   ]
 
-  defp clausify_opts(opts),
+  @doc false
+  def clausify_opts(opts),
     do: [sine_limit: Keyword.get(opts, :sine_limit, 55)] ++ Keyword.take(opts, @clausify_keys)
 
   @doc """
@@ -494,30 +529,33 @@ defmodule Astraea.Prover do
     timeout_ms = Keyword.get(opts, :timeout_ms, 2_500)
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     index_opts = [backend: Keyword.get(opts, :index_backend, :auto)]
+    ord_opts = Ordering.opts(opts)
+    higher_order = not Fragment.first_order?(arena, input_clauses)
+    clause_features = clause_model(opts) != nil or Keyword.get(opts, :trace_given, false)
 
     state = %__MODULE__{
       arena: arena,
       active_index: FVIndex.new(index_opts),
       fp_index: new_fingerprints(opts),
       arith: arithmetic?(arena),
-      higher_order: not Fragment.first_order?(arena, input_clauses),
+      higher_order: higher_order,
       passive: passive_queue(opts),
-      passive_index: FVIndex.new(index_opts),
-      clause_features: clause_model(opts) != nil or Keyword.get(opts, :trace_given, false),
+      clause_features: clause_features,
       conj_syms:
-        if(clause_model(opts) != nil or Keyword.get(opts, :trace_given, false),
+        if(clause_features,
           do: conjecture_symbols(arena, input_clauses, opts),
           else: MapSet.new()
         ),
       trace: if(Keyword.get(opts, :trace_given, false), do: %{samples: [], alias: %{}}),
       levels: if(Keyword.has_key?(opts, :clause_levels), do: %{}),
-      guesses: if(clause_model(opts) != nil or Keyword.get(opts, :trace_given, false), do: %{}),
+      guesses: if(clause_features, do: %{}),
       max_iterations: Keyword.get(opts, :max_iterations, :infinity),
       max_clause_lits: Keyword.get(opts, :max_clause_lits, :infinity),
       max_clause_weight: Keyword.get(opts, :max_clause_weight, :infinity),
       max_units: Keyword.get(opts, :max_units, :infinity),
       backward_subsumption: Keyword.get(opts, :backward_subsumption, true),
       demodulation: Keyword.get(opts, :demodulation, true),
+      csr?: Keyword.get(opts, :csr, true),
       scoring_mode: Keyword.get(opts, :scoring_mode, :goal_directed),
       sine_filtered: Keyword.get(opts, :sine_filtered, false),
       input_incomplete: Keyword.get(opts, :input_incomplete, []),
@@ -526,6 +564,26 @@ defmodule Astraea.Prover do
       start_reductions: elem(Process.info(self(), :reductions), 1),
       deadline_ms: deadline,
       opts: opts,
+      ord_opts: ord_opts,
+      demod_opts: [bool_rules: higher_order, term_ordering: ord_opts.term_ordering],
+      fingerprints?: Keyword.get(opts, :fingerprints, true),
+      fingerprint_backend: resolve_fingerprint_backend(Keyword.get(opts, :fingerprint_backend, :auto)),
+      paramod_flex?: Keyword.get(opts, :paramod_flex, false),
+      green_targets?: Keyword.get(opts, :green_targets, false),
+      flex_resolution: Keyword.get(opts, :flex_resolution, :ground),
+      constraint_resolution?: Keyword.get(opts, :constraint_resolution, true),
+      constraint_flex?: Keyword.get(opts, :constraint_flex, false),
+      delayed_unification?: Keyword.get(opts, :delayed_unification, true),
+      fluid_sup?: Keyword.get(opts, :fluid_sup, false),
+      fluid_max: Keyword.get(opts, :fluid_max, 8),
+      unify_bounds: [
+        max_depth: Keyword.get(opts, :unify_depth, 2),
+        max_unifiers: Keyword.get(opts, :unifier_count, 2),
+        max_steps: Keyword.get(opts, :unify_steps, 24)
+      ],
+      subsumption_method: Keyword.get(opts, :subsumption, :matching),
+      no_ord_check: Keyword.get(opts, :no_ord_check, []),
+      lemma_bus?: Keyword.get(opts, :lemma_bus, false),
       cooperate: opts |> Keyword.get(:cooperate, []) |> Enum.map(&normalize_external/1),
       coop_interval: Keyword.get(opts, :cooperate_interval, 40),
       coop_max_jobs: Keyword.get(opts, :cooperate_max_jobs, 1),
@@ -652,6 +710,17 @@ defmodule Astraea.Prover do
     # Pass 1: Register all initial clauses as `:axiom` steps in their original order;
     # seeded clauses keep the ids of their existing derivations instead.
     entries = if seed_ids, do: Enum.zip(clauses, seed_ids), else: Enum.map(clauses, &{&1, nil})
+
+    case try_immediate_reflexive_refutation(state, entries) do
+      {:proved, state, empty_id} ->
+        {:proved, state, empty_id}
+
+      :none ->
+        init_non_reflexive_clauses(state, entries)
+    end
+  end
+
+  defp init_non_reflexive_clauses(%__MODULE__{} = state, entries) do
     sos_input = state.opts |> Keyword.get(:sos_clauses, []) |> MapSet.new()
     {entries, state} = drop_oversized(state, Enum.with_index(entries))
 
@@ -731,6 +800,59 @@ defmodule Astraea.Prover do
                   {:cont, {:cont, st4}}
               end
           end
+        end
+      end
+    end)
+  end
+
+  # Immediate O(1) refutation for an input unit negative reflexive equation
+  # `~(s = s)` before `drop_oversized/2`: avoids dropping large beta-normal
+  # identities like Church numeral equalities (`NUM417^1`) and avoids walking
+  # their term trees for feature vectors, weights, or signatures.
+  defp try_immediate_reflexive_refutation(%__MODULE__{} = state, entries) do
+    Enum.find_value(entries, :none, fn {clause, seed_id} ->
+      if MapSet.size(clause) == 1 do
+        case :maps.next(:maps.iterator(clause.map)) do
+          {{:neg, eq_id}, _, _} ->
+            case Arena.get_node(state.arena, eq_id) do
+              {@tag_eq, _, _, s, s} ->
+                {arena, norm_s} = Arena.beta_eta_norm(state.arena, s)
+
+                if norm_s == s do
+                  st = %{state | arena: arena}
+
+                  {st, ax_id} =
+                    case seed_id do
+                      nil ->
+                        {st, ax_item} =
+                          add_aux_step(st, {:axiom, st.next_step_id, clause}, clause, 0)
+
+                        {st, ax_item.id}
+
+                      id ->
+                        {st, id}
+                    end
+
+                  {st, refl_item} =
+                    add_aux_step(st, {:refl, st.next_step_id, s}, MapSet.new([{:pos, eq_id}]), 0)
+
+                  {st, res_item} =
+                    add_aux_step(
+                      st,
+                      {:resolve, st.next_step_id, refl_item.id, ax_id, {:pos, eq_id}},
+                      MapSet.new(),
+                      0
+                    )
+
+                  {:proved, %{st | refuted: res_item.id}, res_item.id}
+                end
+
+              _ ->
+                nil
+            end
+
+          _ ->
+            nil
         end
       end
     end)
@@ -823,70 +945,130 @@ defmodule Astraea.Prover do
   # expanded by search-time clausification (`Calculus.Cnf`): its clauses replace it,
   # so it neither simplifies the processed set nor becomes active.
   defp given_clause_step(%__MODULE__{} = state) do
+    prev_slot = state.passive.slot
+    prev_taken = state.passive.taken
     {given, passive, guided} = select_given(state)
 
-    state = %{
-      state
-      | passive: passive,
-        guided: guided,
-        passive_index: FVIndex.delete(state.passive_index, [given.id]),
-        iterations: state.iterations + 1
-    }
+    if guided == nil and forward_subsumed?(state, given) do
+      passive = %{passive | slot: prev_slot, taken: prev_taken}
 
-    state = trace_given(state, given)
-    selected_id = given.id
-    {state, given} = condense_clause(state, given)
+      saturation_loop(%{
+        state
+        | passive: passive,
+          forward_subsumed: state.forward_subsumed + 1
+      })
+    else
+      state = %{
+        state
+        | passive: passive,
+          guided: guided,
+          iterations: state.iterations + 1
+      }
 
-    case simplify(state, given) do
-      {:proved, state, empty_id} ->
-        finish(state, finalize_proof(state, empty_id))
+      state = trace_given(state, given)
+      selected_id = given.id
+      {state, given} = condense_clause(state, given)
 
-      {:dropped, state} ->
-        saturation_loop(state)
+      {state, given} =
+        if MapSet.disjoint?(given.fvar_ids, state.active_fvar_ids),
+          do: {state, given},
+          else: freshen_clause_item(state, given)
 
-      {:ok, state, given} ->
-        state = trace_alias(state, given.id, selected_id)
+      case simplify(state, given) do
+        {:proved, state, empty_id} ->
+          finish(state, finalize_proof(state, empty_id))
 
-        cond do
-          tautology_clause?(state.arena, given.lits) ->
-            saturation_loop(state)
+        {:dropped, state} ->
+          passive =
+            if guided == nil,
+              do: %{state.passive | slot: prev_slot, taken: prev_taken},
+              else: state.passive
 
-          forward_subsumed?(state, given) ->
-            saturation_loop(%{state | forward_subsumed: state.forward_subsumed + 1})
+          saturation_loop(%{state | passive: passive})
 
-          true ->
-            atomic? = Cnf.atomic?(state.arena, given.lits)
+        {:ok, state, given} ->
+          state = trace_alias(state, given.id, selected_id)
 
-            state =
-              if atomic?,
-                do: state |> backward_subsume(given) |> backward_demodulate(given),
-                else: state
+          cond do
+            tautology_clause?(state.arena, given.lits) ->
+              passive =
+                if guided == nil,
+                  do: %{state.passive | slot: prev_slot, taken: prev_taken},
+                  else: state.passive
 
-            if state.refuted do
-              finish(state, finalize_proof(state, state.refuted))
-            else
-              case generate_inferences(state, given) do
-                {:proved, state, empty_id} ->
-                  finish(state, finalize_proof(state, empty_id))
+              saturation_loop(%{state | passive: passive})
 
-                {:cont, state, new_items} ->
-                  state
-                  |> activate(given, atomic?)
-                  |> enqueue_passive(new_items)
-                  |> saturation_loop()
+            forward_subsumed?(state, given) ->
+              passive =
+                if guided == nil,
+                  do: %{state.passive | slot: prev_slot, taken: prev_taken},
+                  else: state.passive
+
+              saturation_loop(%{
+                state
+                | passive: passive,
+                  forward_subsumed: state.forward_subsumed + 1
+              })
+
+            true ->
+              atomic? = Cnf.atomic?(state.arena, given.lits)
+
+              state =
+                if atomic?,
+                  do:
+                    state
+                    |> backward_subsume(given)
+                    |> backward_demodulate(given)
+                    |> backward_csr(given),
+                  else: state
+
+              if state.refuted do
+                finish(state, finalize_proof(state, state.refuted))
+              else
+                given = if atomic?, do: cache_active_data(state, given), else: given
+
+                case generate_inferences(state, given, atomic?) do
+                  {:proved, state, empty_id} ->
+                    finish(state, finalize_proof(state, empty_id))
+
+                  {:cont, state, new_items} ->
+                    state
+                    |> activate(given, atomic?)
+                    |> enqueue_passive(new_items)
+                    |> saturation_loop()
+                end
               end
-            end
-        end
+          end
+      end
     end
   end
 
   defp activate(%__MODULE__{} = state, _item, false = _atomic?), do: state
 
   defp activate(%__MODULE__{} = state, item, true = _atomic?) do
+    item = state |> ensure_sfv(item) |> then(&ensure_active_cache(state, &1))
+
+    active_by_head =
+      Enum.reduce(item.head_keys, state.active_by_head, fn key, by_head ->
+        Map.update(by_head, key, MapSet.new([item.id]), &MapSet.put(&1, item.id))
+      end)
+
+    csr_by_head =
+      if state.csr? and item.csr_head_keys != [] do
+        Enum.reduce(item.csr_head_keys, state.csr_by_head, fn key, by_head ->
+          Map.update(by_head, key, MapSet.new([item.id]), &MapSet.put(&1, item.id))
+        end)
+      else
+        state.csr_by_head
+      end
+
     state = %{
       state
       | active: [item | state.active],
         active_by_id: Map.put(state.active_by_id, item.id, item),
+        active_by_head: active_by_head,
+        csr_by_head: csr_by_head,
+        active_fvar_ids: MapSet.union(state.active_fvar_ids, item.fvar_ids),
         active_index:
           FVIndex.insert(state.active_index, item.id, Subsumption.subsumption_fv(item))
     }
@@ -905,10 +1087,80 @@ defmodule Astraea.Prover do
             Demodulator.add_rules(
               state.rules,
               state.arena,
-              Demodulator.rules(state.arena, item, demod_opts(state))
+              Demodulator.rules(state.arena, item, state.demod_opts)
             )
       },
       else: state
+  end
+
+  defp ensure_active_cache(_state, %{eligible: _} = item), do: item
+  defp ensure_active_cache(%__MODULE__{} = state, item), do: cache_active_data(state, item)
+
+  # Precomputes invariant per-clause data once when a clause becomes given/active:
+  # eligible literals, paramod sides (with types & fps), subterms & skipped flex count,
+  # atom fingerprints, and rigid head keys for indexed constraint resolution.
+  defp cache_active_data(%__MODULE__{} = state, item) do
+    arena = state.arena
+    eligible = Ordering.eligible(arena, item.lits, state.ord_opts)
+    fp? = state.fingerprints?
+
+    atom_fps =
+      if fp? do
+        Map.new(item.lits, fn {_pol, atom_id} ->
+          {atom_id, compute_atom_fp(arena, atom_id)}
+        end)
+      else
+        %{}
+      end
+
+    p_sides =
+      if MapSet.size(item.lits) <= 2 do
+        paramod_sides(state, item, eligible)
+      else
+        []
+      end
+
+    {subterms_by_atom, skipped_flex_eligible} =
+      Enum.reduce(item.lits, {%{}, 0}, fn {_pol, atom_id} = lit, {sub_map, sk_acc} ->
+        {subs, skipped} =
+          atom_subterms_and_flex(
+            arena,
+            atom_id,
+            state.green_targets?,
+            state.paramod_flex?,
+            fp?
+          )
+
+        sk_acc = if MapSet.member?(eligible, lit), do: sk_acc + skipped, else: sk_acc
+        {Map.put(sub_map, atom_id, subs), sk_acc}
+      end)
+
+    head_keys =
+      if state.higher_order and state.constraint_resolution? do
+        for {pol, a} <- eligible,
+            (key = HeadIndex.head(arena, a)) != :flex,
+            uniq: true,
+            do: {pol, key}
+      else
+        []
+      end
+
+    csr_head_keys =
+      if state.csr? and Csr.eligible_active?(item) do
+        for {pol, a} <- item.lits, uniq: true, do: {pol, HeadIndex.head(arena, a)}
+      else
+        []
+      end
+
+    Map.merge(item, %{
+      eligible: eligible,
+      atom_fps: atom_fps,
+      paramod_sides: p_sides,
+      subterms_by_atom: subterms_by_atom,
+      skipped_flex_eligible: skipped_flex_eligible,
+      head_keys: head_keys,
+      csr_head_keys: csr_head_keys
+    })
   end
 
   # Positive equations the calculus cannot fully use: `paramod_directed/3` only
@@ -928,11 +1180,14 @@ defmodule Astraea.Prover do
   defp add_unit(%__MODULE__{} = state, item) do
     if MapSet.size(item.lits) == 1 and below?(state.unit_count, state.max_units) do
       [{pol, atom}] = MapSet.to_list(item.lits)
+      entry = Map.put(item, :unit_lit, {pol, atom})
+      units = DiscriminationTree.put(state.units, state.arena, pol, atom, entry)
 
       %{
         state
-        | units: HeadIndex.put(state.units, state.arena, pol, atom, item),
-          unit_count: state.unit_count + 1
+        | units: units,
+          unit_count: DiscriminationTree.size(units),
+          active_fvar_ids: MapSet.union(state.active_fvar_ids, item.fvar_ids)
       }
     else
       state
@@ -951,15 +1206,61 @@ defmodule Astraea.Prover do
 
   defp remove_active(%__MODULE__{} = state, ids) do
     gone = MapSet.new(ids)
-    units = HeadIndex.reject(state.units, gone)
+    units = DiscriminationTree.reject(state.units, gone)
+
+    active_by_head =
+      Enum.reduce(ids, state.active_by_head, fn id, by_head ->
+        case Map.get(state.active_by_id, id) do
+          %{head_keys: keys} ->
+            Enum.reduce(keys, by_head, fn key, m ->
+              case Map.get(m, key) do
+                nil ->
+                  m
+
+                set ->
+                  set2 = MapSet.delete(set, id)
+                  if MapSet.size(set2) == 0, do: Map.delete(m, key), else: Map.put(m, key, set2)
+              end
+            end)
+
+          _ ->
+            by_head
+        end
+      end)
+
+    csr_by_head =
+      if map_size(state.csr_by_head) == 0 do
+        state.csr_by_head
+      else
+        Enum.reduce(ids, state.csr_by_head, fn id, by_head ->
+          case Map.get(state.active_by_id, id) do
+            %{csr_head_keys: keys} when keys != [] ->
+              Enum.reduce(keys, by_head, fn key, m ->
+                case Map.get(m, key) do
+                  nil ->
+                    m
+
+                  set ->
+                    set2 = MapSet.delete(set, id)
+                    if MapSet.size(set2) == 0, do: Map.delete(m, key), else: Map.put(m, key, set2)
+                end
+              end)
+
+            _ ->
+              by_head
+          end
+        end)
+      end
 
     %{
       state
       | active: Enum.reject(state.active, &MapSet.member?(gone, &1.id)),
         active_by_id: Map.drop(state.active_by_id, ids),
+        active_by_head: active_by_head,
+        csr_by_head: csr_by_head,
         active_index: FVIndex.delete(state.active_index, ids),
         units: units,
-        unit_count: length(HeadIndex.values(units)),
+        unit_count: DiscriminationTree.size(units),
         rules: DiscriminationTree.reject(state.rules, gone)
     }
     |> fingerprint_remove(gone)
@@ -1007,70 +1308,43 @@ defmodule Astraea.Prover do
   end
 
   defp eval_simplify(%__MODULE__{} = state, :dropped), do: {state, :dropped}
+  defp eval_simplify(%__MODULE__{eval_simplify: false} = state, item), do: {state, item}
 
   defp eval_simplify(%__MODULE__{} = state, item) do
-    if state.eval_simplify or calculus_opt(state, :eval_simplify, false) do
-      case Evaluator.simplify_clause(state.arena, item.lits) do
-        {arena, :unchanged} ->
-          {%{state | arena: arena}, item}
+    case Evaluator.simplify_clause(state.arena, item.lits) do
+      {arena, :unchanged} ->
+        {%{state | arena: arena}, item}
 
-        {arena, :tautology} ->
-          {%{state | arena: arena}, :dropped}
+      {arena, :tautology} ->
+        {%{state | arena: arena}, :dropped}
 
-        {arena, {:simplified, lits}} ->
-          state = %{state | arena: arena}
+      {arena, {:simplified, lits}} ->
+        state = %{state | arena: arena}
 
-          {state, evaluated} =
-            add_step(
-              state,
-              {:eval, state.next_step_id, item.id, lits},
-              lits,
-              item.depth,
-              item.guards
-            )
+        {state, evaluated} =
+          add_step(
+            state,
+            {:eval, state.next_step_id, item.id, lits},
+            lits,
+            item.depth,
+            item.guards
+          )
 
-          if MapSet.size(lits) == 0 do
-            case handle_empty_clause(state, evaluated) do
-              {:proved, state, empty_id} -> {%{state | refuted: empty_id}, :dropped}
-              {:cont, state, _} -> {state, :dropped}
-            end
-          else
-            {state, evaluated}
+        if MapSet.size(lits) == 0 do
+          case handle_empty_clause(state, evaluated) do
+            {:proved, state, empty_id} -> {%{state | refuted: empty_id}, :dropped}
+            {:cont, state, _} -> {state, :dropped}
           end
-      end
-    else
-      {state, item}
+        else
+          {state, evaluated}
+        end
     end
   end
 
   defp simplify_forward(state, :dropped), do: {:dropped, state}
 
   defp simplify_forward(%__MODULE__{} = state, item) do
-    case unit_simplify(state, item) do
-      {:proved, st, empty_id} ->
-        {:proved, st, empty_id}
-
-      {:dropped, st} ->
-        {:dropped, st}
-
-      {:ok, st, item} ->
-        if st.demodulation and not DiscriminationTree.empty?(st.rules) do
-          case demodulate(st, item, 4) do
-            {:proved, st2, empty_id} ->
-              {:proved, st2, empty_id}
-
-            {:dropped, st2} ->
-              {:dropped, st2}
-
-            {st2, rewritten, _fuel} ->
-              if tautology_clause?(st2.arena, rewritten.lits),
-                do: {:dropped, st2},
-                else: {:ok, st2, rewritten}
-          end
-        else
-          {:ok, st, item}
-        end
-    end
+    unit_simplify(state, item)
   end
 
   # ---------------------------------------------------------------------------
@@ -1107,17 +1381,18 @@ defmodule Astraea.Prover do
         {arena, guard_atom} = ProofChecker.avatar_guard(st.arena, comp_lits)
         st = %{st | arena: arena}
 
-        case Enum.find(st.sat_atom_map, fn {_var, atom} -> atom == guard_atom end) do
-          {var_id, _atom} ->
+        case Map.fetch(st.sat_var_by_atom, guard_atom) do
+          {:ok, var_id} ->
             {{var_id, guard_atom, comp_lits}, st}
 
-          nil ->
+          :error ->
             var_id = st.next_sat_var
 
             st = %{
               st
               | next_sat_var: var_id + 1,
-                sat_atom_map: Map.put(st.sat_atom_map, var_id, guard_atom)
+                sat_atom_map: Map.put(st.sat_atom_map, var_id, guard_atom),
+                sat_var_by_atom: Map.put(st.sat_var_by_atom, guard_atom, var_id)
             }
 
             {{var_id, guard_atom, comp_lits}, st}
@@ -1288,7 +1563,6 @@ defmodule Astraea.Prover do
       |> remove_active(Enum.map(off_active, & &1.id))
       |> Map.merge(%{
         passive: PassiveQueue.delete(state.passive, off_passive_ids),
-        passive_index: FVIndex.delete(state.passive_index, off_passive_ids),
         locked: Map.new(still_locked ++ off_active ++ off_passive, &{&1.id, &1})
       })
 
@@ -1310,9 +1584,7 @@ defmodule Astraea.Prover do
   defp requeue(%__MODULE__{} = state, item) do
     %{
       state
-      | passive: PassiveQueue.insert(state.passive, put_clause_features(state, item)),
-        passive_index:
-          FVIndex.insert(state.passive_index, item.id, Subsumption.subsumption_fv(item))
+      | passive: PassiveQueue.insert(state.passive, put_clause_features(state, item))
     }
   end
 
@@ -1367,13 +1639,18 @@ defmodule Astraea.Prover do
     end)
   end
 
+  defp enqueue_passive(%__MODULE__{} = state, []), do: state
+
   defp enqueue_passive(%__MODULE__{} = state, items) do
     {state, items} =
       if state.avatar do
-        Enum.reduce(items, {state, []}, fn it, {st, acc} ->
-          {st2, split_items} = maybe_avatar_split(st, it)
-          {st2, acc ++ split_items}
-        end)
+        {st, rev_items} =
+          Enum.reduce(items, {state, []}, fn it, {st, acc} ->
+            {st2, split_items} = maybe_avatar_split(st, it)
+            {st2, Enum.reverse(split_items, acc)}
+          end)
+
+        {st, Enum.reverse(rev_items)}
       else
         {state, items}
       end
@@ -1395,69 +1672,109 @@ defmodule Astraea.Prover do
           not enabled?(st, item) ->
             {:cont, {%{st | locked: Map.put(st.locked, item.id, item)}, acc}}
 
+          MapSet.size(item.lits) == 0 ->
+            case handle_empty_clause(st, item) do
+              {:proved, st2, empty_id} -> {:halt, {%{st2 | refuted: empty_id}, acc}}
+              {:cont, st2, _} -> {:cont, {st2, acc}}
+            end
+
+          tautology_clause?(st.arena, item.lits) ->
+            {:cont, {st, acc}}
+
           true ->
-            {st, item} = arith_simplify(st, item)
-            {st, item} = eval_simplify(st, item)
+            raw_sig_key = clause_sig_key(st.arena, item)
 
-            case simplify_forward(st, item) do
-              {:proved, st2, empty_id} ->
-                {:halt, {%{st2 | refuted: empty_id}, acc}}
+            if MapSet.member?(st.seen_clauses, raw_sig_key) do
+              {:cont, {st, acc}}
+            else
+              raw_id = item.id
+              {st, item} = arith_simplify(st, item)
+              {st, item} = eval_simplify(st, item)
 
-              {:dropped, st2} ->
-                {:cont, {st2, acc}}
+              case simplify_forward(st, item) do
+                {:proved, st2, empty_id} ->
+                  {:halt, {%{st2 | refuted: empty_id}, acc}}
 
-              {:ok, st2, item} ->
-                num_lits = MapSet.size(item.lits)
+                {:dropped, st2} ->
+                  {:cont, {st2, acc}}
 
-                cond do
-                  num_lits == 0 ->
-                    case handle_empty_clause(st2, item) do
-                      {:proved, st3, empty_id} ->
-                        {:halt, {%{st3 | refuted: empty_id}, acc}}
+                {:ok, st2, item} ->
+                  num_lits = MapSet.size(item.lits)
 
-                      {:cont, st3, _} ->
-                        {:cont, {st3, acc}}
-                    end
+                  cond do
+                    num_lits == 0 ->
+                      case handle_empty_clause(st2, item) do
+                        {:proved, st3, empty_id} ->
+                          {:halt, {%{st3 | refuted: empty_id}, acc}}
 
-                  exceeds?(num_lits, st2.max_clause_lits) or
-                      (exceeds?(item.weight, st2.max_clause_weight) and num_lits > 2) ->
-                    {:cont, {%{st2 | discarded_clauses: st2.discarded_clauses + 1}, acc}}
+                        {:cont, st3, _} ->
+                          {:cont, {st3, acc}}
+                      end
 
-                  tautology_clause?(st2.arena, item.lits) ->
-                    {:cont, {st2, acc}}
+                    exceeds?(num_lits, st2.max_clause_lits) or
+                        (exceeds?(item.weight, st2.max_clause_weight) and num_lits > 2) ->
+                      {:cont, {%{st2 | discarded_clauses: st2.discarded_clauses + 1}, acc}}
 
-                  true ->
-                    sig = canonical_clause_sig(st2.arena, item.lits)
-                    sig_key = if MapSet.size(item.guards) > 0, do: {sig, item.guards}, else: sig
+                    item.id == raw_id ->
+                      {:cont,
+                       {%{st2 | seen_clauses: MapSet.put(st2.seen_clauses, raw_sig_key)},
+                        [item | acc]}}
 
-                    if MapSet.member?(st2.seen_clauses, sig_key),
-                      do: {:cont, {st2, acc}},
-                      else:
-                        {:cont,
-                         {%{st2 | seen_clauses: MapSet.put(st2.seen_clauses, sig_key)},
-                          [item | acc]}}
-                end
+                    tautology_clause?(st2.arena, item.lits) ->
+                      {:cont, {st2, acc}}
+
+                    true ->
+                      sig_key = clause_sig_key(st2.arena, item)
+
+                      if MapSet.member?(st2.seen_clauses, sig_key),
+                        do: {:cont, {st2, acc}},
+                        else:
+                          {:cont,
+                           {%{st2 | seen_clauses: MapSet.put(st2.seen_clauses, sig_key)},
+                            [item | acc]}}
+                  end
+              end
             end
         end
       end)
 
-    fresh = Enum.reverse(fresh)
+    case fresh do
+      [] ->
+        state
 
-    subsumers =
-      FVIndex.subsumers_batch(state.active_index, Enum.map(fresh, &Subsumption.subsumption_fv/1))
+      _ ->
+        fresh =
+          fresh
+          |> Enum.reverse()
+          |> Enum.map(&ensure_sfv(state, &1))
 
-    Enum.zip_reduce(fresh, subsumers, state, fn item, candidate_ids, st ->
-      if subsumed_by_any?(st, candidate_ids, item) do
-        %{st | forward_subsumed: st.forward_subsumed + 1}
-      else
-        %{
-          st
-          | passive: PassiveQueue.insert(st.passive, put_clause_features(st, item)),
-            passive_index:
-              FVIndex.insert(st.passive_index, item.id, Subsumption.subsumption_fv(item))
-        }
-      end
-    end)
+        subsumers =
+          FVIndex.subsumers_batch(
+            state.active_index,
+            Enum.map(fresh, &Subsumption.subsumption_fv/1)
+          )
+
+        Enum.zip_reduce(fresh, subsumers, state, fn item, candidate_ids, st ->
+          if subsumed_by_any?(st, candidate_ids, item) do
+            %{st | forward_subsumed: st.forward_subsumed + 1}
+          else
+            %{
+              st
+              | passive: PassiveQueue.insert(st.passive, put_clause_features(st, item))
+            }
+          end
+        end)
+    end
+  end
+
+  defp ensure_sfv(_state, %{sfv: _} = item), do: item
+
+  defp ensure_sfv(%__MODULE__{arena: arena}, item),
+    do: Map.put(item, :sfv, Subsumption.clause_fv(arena, item.lits))
+
+  defp clause_sig_key(arena, item) do
+    sig = canonical_clause_sig(arena, item.lits)
+    if MapSet.size(item.guards) > 0, do: {sig, item.guards}, else: sig
   end
 
   # ---------------------------------------------------------------------------
@@ -1465,6 +1782,8 @@ defmodule Astraea.Prover do
   # ---------------------------------------------------------------------------
 
   defp forward_subsumed?(%__MODULE__{} = state, item) do
+    item = ensure_sfv(state, item)
+
     subsumed_by_any?(
       state,
       FVIndex.subsumers(state.active_index, Subsumption.subsumption_fv(item)),
@@ -1477,7 +1796,7 @@ defmodule Astraea.Prover do
       subsumer = Map.fetch!(state.active_by_id, id)
 
       guards_within?(subsumer, item) and
-        Subsumption.subsumes?(state.arena, subsumer, item, subsumption(state))
+        Subsumption.subsumes?(state.arena, subsumer, item, state.subsumption_method)
     end)
   end
 
@@ -1486,39 +1805,35 @@ defmodule Astraea.Prover do
   # would be lost and a saturation could wrongly count as complete.
   defp guards_within?(premise, target), do: MapSet.subset?(premise.guards, target.guards)
 
-  # Leo-III `SubsumptionControl.testBackwardSubsumptionFVI`, on both clause sets.
+  # Discount-loop backward subsumption over the active set only; passive clauses
+  # are checked by `forward_subsumed?/2` when selected.
   defp backward_subsume(%__MODULE__{backward_subsumption: false} = state, _given), do: state
 
   defp backward_subsume(%__MODULE__{} = state, given) do
+    given = ensure_sfv(state, given)
     fv = Subsumption.subsumption_fv(given)
 
     active_ids =
       for id <- FVIndex.subsumed(state.active_index, fv),
           item = Map.fetch!(state.active_by_id, id),
           guards_within?(given, item),
-          Subsumption.subsumes?(state.arena, given, item, subsumption(state)),
+          Subsumption.subsumes?(state.arena, given, item, state.subsumption_method),
           do: id
 
-    passive_ids =
-      for id <- FVIndex.subsumed(state.passive_index, fv),
-          item = state.passive.items[id],
-          guards_within?(given, item),
-          Subsumption.subsumes?(state.arena, given, item, subsumption(state)),
-          do: id
+    case active_ids do
+      [] ->
+        state
 
-    state = remove_active(state, active_ids)
-
-    %{
-      state
-      | passive: PassiveQueue.delete(state.passive, passive_ids),
-        passive_index: FVIndex.delete(state.passive_index, passive_ids),
-        backward_subsumed: state.backward_subsumed + length(active_ids) + length(passive_ids)
-    }
+      _ ->
+        state = remove_active(state, active_ids)
+        %{state | backward_subsumed: state.backward_subsumed + length(active_ids)}
+    end
   end
 
-  # Forward simplification to a fixpoint: unit simplification and demodulation.
+  # Forward simplification to a fixpoint: unit simplification, CSR, and demodulation.
   defp simplify(%__MODULE__{} = state, item, fuel \\ @max_rewrites) do
-    with {:ok, state, item} <- unit_simplify(state, item) do
+    with {:ok, state, item} <- unit_simplify(state, item),
+         {:ok, state, item} <- csr_simplify(state, item) do
       case demodulate(state, item, fuel) do
         {:proved, state, empty_id} -> {:proved, state, empty_id}
         {:dropped, state} -> {:dropped, state}
@@ -1583,7 +1898,7 @@ defmodule Astraea.Prover do
             step = {:cnf, state.next_step_id, redex.rule.item.id, {rule_pol, p}, :lift_bool}
 
             {st, lifted} =
-              add_step(
+              add_aux_step(
                 %{state | arena: ar},
                 step,
                 MapSet.new([{:pos, eq}]),
@@ -1591,7 +1906,7 @@ defmodule Astraea.Prover do
                 redex.rule.item.guards
               )
 
-            {st, lifted, eq}
+            {st, Map.put(lifted, :fvar_ids, redex.rule.item.fvar_ids), eq}
           end
 
         {state, rule_inst, eq_inst} =
@@ -1650,7 +1965,7 @@ defmodule Astraea.Prover do
   defp backward_demodulate(%__MODULE__{demodulation: false} = state, _given), do: state
 
   defp backward_demodulate(%__MODULE__{} = state, given) do
-    case Demodulator.rules(state.arena, given, demod_opts(state)) do
+    case Demodulator.rules(state.arena, given, state.demod_opts) do
       [] ->
         state
 
@@ -1694,7 +2009,7 @@ defmodule Astraea.Prover do
   # `subst` that maps `clause_item.lits` onto a strict subset of itself, replaces `clause_item`
   # with the condensed clause via an LCF `:subst` step.
   defp condense_clause(%__MODULE__{} = state, clause_item) do
-    if MapSet.size(clause_item.fvars) <= 1 or MapSet.size(clause_item.lits) <= 1 do
+    if MapSet.size(clause_item.fvar_ids) <= 1 or MapSet.size(clause_item.lits) <= 1 do
       {state, clause_item}
     else
       lits = MapSet.to_list(clause_item.lits)
@@ -1750,9 +2065,9 @@ defmodule Astraea.Prover do
     match_res =
       Enum.find_value(clause_item.lits, fn {pol, target_atom} ->
         state.units
-        |> HeadIndex.lookup(state.arena, opposite(pol), target_atom)
+        |> DiscriminationTree.lookup(state.arena, opposite(pol), target_atom)
         |> Enum.find_value(fn unit_c ->
-          [{unit_pol, unit_atom}] = MapSet.to_list(unit_c.lits)
+          {unit_pol, unit_atom} = unit_c.unit_lit
 
           with true <- unit_c.id != clause_item.id,
                true <- guards_within?(unit_c, clause_item),
@@ -1816,6 +2131,271 @@ defmodule Astraea.Prover do
     end
   end
 
+  # Non-Unit Contextual Simplify-Reflect (`Astraea.Engine.Csr`):
+  # Strips a literal from `item` when an active clause `D` (2..5 literals, guards
+  # within `item`) matches that literal with opposite polarity and all remaining
+  # literals of `D` into `item` via `:subst` + `:resolve`.
+  defp csr_simplify(%__MODULE__{csr?: false} = state, item), do: {:ok, state, item}
+
+  defp csr_simplify(%__MODULE__{csr_by_head: csr_by_head} = state, item)
+       when map_size(csr_by_head) == 0,
+       do: {:ok, state, item}
+
+  defp csr_simplify(%__MODULE__{} = state, item) do
+    item_size = MapSet.size(item.lits)
+
+    if item_size < 2 do
+      {:ok, state, item}
+    else
+      cand_ids =
+        Enum.reduce(item.lits, MapSet.new(), fn {pol, atom}, acc ->
+          opp = opposite(pol)
+          head = HeadIndex.head(state.arena, atom)
+
+          acc =
+            case Map.get(state.csr_by_head, {opp, head}) do
+              nil -> acc
+              ids -> MapSet.union(acc, ids)
+            end
+
+          if head == :flex do
+            acc
+          else
+            case Map.get(state.csr_by_head, {opp, :flex}) do
+              nil -> acc
+              ids -> MapSet.union(acc, ids)
+            end
+          end
+        end)
+
+      if MapSet.size(cand_ids) == 0 do
+        {:ok, state, item}
+      else
+        candidates =
+          Enum.reduce(cand_ids, [], fn id, acc ->
+            case Map.get(state.active_by_id, id) do
+              nil ->
+                acc
+
+              c ->
+                if MapSet.size(c.lits) <= item_size and guards_within?(c, item),
+                  do: [c | acc],
+                  else: acc
+            end
+          end)
+
+        case Csr.find_reduction(state.arena, item, candidates) do
+          :none ->
+            {:ok, state, item}
+
+          {:ok,
+           %{
+             active: active_c,
+             active_lit: {a_pol, a_atom},
+             target_lit: {_t_pol, t_atom},
+             subst: subst
+           }} ->
+            {st, active_inst, _} = apply_subst_if_needed(state, active_c, subst, a_atom)
+
+            {pos_inst, neg_inst} =
+              if a_pol == :pos do
+                {active_inst, item}
+              else
+                {item, active_inst}
+              end
+
+            case find_resolvable_atom(st.arena, pos_inst.lits, neg_inst.lits, t_atom) do
+              {:ok, arena, resolve_atom, pos_lit, neg_lit} ->
+                resolvent =
+                  MapSet.union(
+                    MapSet.delete(pos_inst.lits, pos_lit),
+                    MapSet.delete(neg_inst.lits, neg_lit)
+                  )
+
+                if MapSet.size(resolvent) >= item_size do
+                  {:ok, state, item}
+                else
+                  st = %{st | arena: arena, csr_reductions: st.csr_reductions + 1}
+                  depth = max(item.depth, active_c.depth)
+                  guards = MapSet.union(item.guards, active_c.guards)
+
+                  {st, res_item} =
+                    add_step(
+                      st,
+                      {:resolve, st.next_step_id, pos_inst.id, neg_inst.id, {:pos, resolve_atom}},
+                      resolvent,
+                      depth,
+                      guards
+                    )
+
+                  if MapSet.size(resolvent) == 0 do
+                    case handle_empty_clause(st, res_item) do
+                      {:proved, st2, empty_id} -> {:proved, st2, empty_id}
+                      {:cont, st2, _} -> {:dropped, st2}
+                    end
+                  else
+                    csr_simplify(st, res_item)
+                  end
+                end
+
+              :error ->
+                {:ok, state, item}
+            end
+        end
+      end
+    end
+  end
+
+  @max_backward_csr_candidates 64
+
+  # Backward Non-Unit Contextual Simplify-Reflect: active clauses (2..5 literals)
+  # whose AVATAR guards include `given`'s guards and that `given` reduces leave the
+  # active set and re-enter passive with the reduced clause.
+  defp backward_csr(%__MODULE__{csr?: false} = state, _given), do: state
+  defp backward_csr(%__MODULE__{refuted: id} = state, _given) when id != nil, do: state
+
+  defp backward_csr(%__MODULE__{csr_by_head: csr_by_head} = state, _given)
+       when map_size(csr_by_head) == 0,
+       do: state
+
+  defp backward_csr(%__MODULE__{} = state, given) do
+    if not Csr.eligible_active?(given) do
+      state
+    else
+      given_size = MapSet.size(given.lits)
+
+      cand_ids =
+        Enum.reduce(given.lits, MapSet.new(), fn {pol, atom}, acc ->
+          opp = opposite(pol)
+          head = HeadIndex.head(state.arena, atom)
+
+          acc =
+            case Map.get(state.csr_by_head, {opp, head}) do
+              nil -> acc
+              ids -> MapSet.union(acc, ids)
+            end
+
+          if head == :flex do
+            acc
+          else
+            case Map.get(state.csr_by_head, {opp, :flex}) do
+              nil -> acc
+              ids -> MapSet.union(acc, ids)
+            end
+          end
+        end)
+
+      if MapSet.size(cand_ids) == 0 do
+        state
+      else
+        {candidates, _count} =
+          Enum.reduce_while(cand_ids, {[], 0}, fn id, {acc, count} ->
+            if count >= @max_backward_csr_candidates do
+              {:halt, {acc, count}}
+            else
+              case Map.get(state.active_by_id, id) do
+                nil ->
+                  {:cont, {acc, count}}
+
+                cand ->
+                  if id != given.id and MapSet.size(cand.lits) >= given_size and
+                       guards_within?(given, cand) do
+                    {:cont, {[cand | acc], count + 1}}
+                  else
+                    {:cont, {acc, count}}
+                  end
+              end
+            end
+          end)
+
+        if candidates == [] do
+          state
+        else
+          {state, rewritten} =
+            Enum.reduce_while(candidates, {state, []}, fn active_c, {st, acc} ->
+              case Csr.reduce_clause(st.arena, active_c, given) do
+                :none ->
+                  {:cont, {st, acc}}
+
+                {:ok,
+                 %{
+                   active: ^given,
+                   active_lit: {a_pol, a_atom},
+                   target_lit: {_t_pol, t_atom},
+                   subst: subst
+                 }} ->
+                  {st_sub, given_inst, _} = apply_subst_if_needed(st, given, subst, a_atom)
+
+                  {pos_inst, neg_inst} =
+                    if a_pol == :pos do
+                      {given_inst, active_c}
+                    else
+                      {active_c, given_inst}
+                    end
+
+                  case find_resolvable_atom(st_sub.arena, pos_inst.lits, neg_inst.lits, t_atom) do
+                    {:ok, arena, resolve_atom, pos_lit, neg_lit} ->
+                      resolvent =
+                        MapSet.union(
+                          MapSet.delete(pos_inst.lits, pos_lit),
+                          MapSet.delete(neg_inst.lits, neg_lit)
+                        )
+
+                      if MapSet.size(resolvent) >= MapSet.size(active_c.lits) do
+                        {:cont, {st, acc}}
+                      else
+                        st_next = %{
+                          st_sub
+                          | arena: arena,
+                            csr_reductions: st_sub.csr_reductions + 1
+                        }
+
+                        depth = max(active_c.depth, given.depth)
+                        guards = MapSet.union(active_c.guards, given.guards)
+
+                        {st_next, res_item} =
+                          add_step(
+                            st_next,
+                            {:resolve, st_next.next_step_id, pos_inst.id, neg_inst.id,
+                             {:pos, resolve_atom}},
+                            resolvent,
+                            depth,
+                            guards
+                          )
+
+                        if MapSet.size(resolvent) == 0 do
+                          case handle_empty_clause(st_next, res_item) do
+                            {:proved, st2, empty_id} ->
+                              {:halt,
+                               {%{st2 | refuted: st2.refuted || empty_id},
+                                [{active_c.id, nil} | acc]}}
+
+                            {:cont, st2, _} ->
+                              {:cont, {st2, [{active_c.id, nil} | acc]}}
+                          end
+                        else
+                          {:cont, {st_next, [{active_c.id, res_item} | acc]}}
+                        end
+                      end
+
+                    :error ->
+                      {:cont, {st, acc}}
+                  end
+              end
+            end)
+
+          if rewritten == [] do
+            state
+          else
+            state
+            |> remove_active(Enum.map(rewritten, &elem(&1, 0)))
+            |> enqueue_passive(rewritten |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1))
+          end
+        end
+      end
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # Inference Generation over the higher-order calculus (`Astraea.Calculus.*`):
   # EqRes, Factoring, HO Instantiation, Resolution, Paramod, PrimSubst,
@@ -1846,70 +2426,62 @@ defmodule Astraea.Prover do
 
   @eq_res_unifiers 2
 
-  defp generate_inferences(%__MODULE__{} = state, given) do
-    if Cnf.atomic?(state.arena, given.lits) do
-      with {:cont, state, items0} <- try_func_ext_unit(state, given),
-           {:cont, state, items1} <- try_immediate_eq_resolution(state, given),
-           {:cont, state, items2} <- try_factoring(state, given),
-           {:cont, state, items2b} <- try_eq_fact(state, given),
-           {:cont, state, items3} <-
-             guessing(state, @guess_prim_subst, &try_ho_pred_instantiation(&1, given)),
-           {:cont, state, items4} <- try_binary_resolution(state, given),
-           {:cont, state, items5} <- try_superposition(state, given),
-           {:cont, state, items5b} <- try_arg_cong(state, given),
-           {:cont, state, items6} <-
-             guessing(state, @guess_prim_subst, &try_prim_subst(&1, given)),
-           {:cont, state, items7} <- try_extensionality(state, given),
-           {:cont, state, items8} <- guessing(state, @guess_func_spec, &try_func_spec(&1, given)),
-           {:cont, state, items9} <-
-             guessing(state, @guess_special, &try_special_instances(&1, given)),
-           {:cont, state, items10} <- guessing(state, @guess_choice, &try_choice(&1, given)),
-           {:cont, state, items11} <- try_induction(state, given),
-           {:cont, state, items12} <-
-             guessing(state, @guess_domain, &try_domain_instances(&1, given)),
-           {:cont, state, items13} <-
-             guessing(state, @guess_inverse, &try_inverse_instances(&1, given)),
-           {:cont, state, items14} <- try_bool_hoist(state, given),
-           {:cont, state, items15} <- try_constraint_resolution(state, given),
-           {:cont, state, items16} <- try_decompose_negative(state, given) do
-        clausify_items(
-          state,
-          items0 ++
-            items1 ++
-            items2 ++
-            items2b ++
-            items3 ++
-            items4 ++
-            items5 ++
-            items5b ++
-            items6 ++
-            items7 ++
-            items8 ++
-            items9 ++
-            items10 ++
-            items11 ++
-            items12 ++
-            items13 ++
-            items14 ++
-            items15 ++
-            items16
-        )
-      end
-    else
-      clausify_items(state, [given])
+  defp generate_inferences(%__MODULE__{} = state, given, true = _atomic?) do
+    with {:cont, state, items0} <- try_func_ext_unit(state, given),
+         {:cont, state, items1} <- try_immediate_eq_resolution(state, given),
+         {:cont, state, items2} <- try_factoring(state, given),
+         {:cont, state, items2b} <- try_eq_fact(state, given),
+         {:cont, state, items3} <-
+           guessing(state, @guess_prim_subst, &try_ho_pred_instantiation(&1, given)),
+         {:cont, state, items4} <- try_binary_resolution(state, given),
+         {:cont, state, items5} <- try_superposition(state, given),
+         {:cont, state, items5b} <- try_arg_cong(state, given),
+         {:cont, state, items6} <-
+           guessing(state, @guess_prim_subst, &try_prim_subst(&1, given)),
+         {:cont, state, items7} <- try_extensionality(state, given),
+         {:cont, state, items8} <- guessing(state, @guess_func_spec, &try_func_spec(&1, given)),
+         {:cont, state, items9} <-
+           guessing(state, @guess_special, &try_special_instances(&1, given)),
+         {:cont, state, items10} <- guessing(state, @guess_choice, &try_choice(&1, given)),
+         {:cont, state, items11} <- try_induction(state, given),
+         {:cont, state, items12} <-
+           guessing(state, @guess_domain, &try_domain_instances(&1, given)),
+         {:cont, state, items13} <-
+           guessing(state, @guess_inverse, &try_inverse_instances(&1, given)),
+         {:cont, state, items14} <- try_bool_hoist(state, given),
+         {:cont, state, items15} <- try_constraint_resolution(state, given),
+         {:cont, state, items16} <- try_decompose_negative(state, given) do
+      clausify_items(
+        state,
+        items0 ++
+          items1 ++
+          items2 ++
+          items2b ++
+          items3 ++
+          items4 ++
+          items5 ++
+          items5b ++
+          items6 ++
+          items7 ++
+          items8 ++
+          items9 ++
+          items10 ++
+          items11 ++
+          items12 ++
+          items13 ++
+          items14 ++
+          items15 ++
+          items16
+      )
     end
+  end
+
+  defp generate_inferences(%__MODULE__{} = state, given, false = _atomic?) do
+    clausify_items(state, [given])
   end
 
   defp calculus_opt(%__MODULE__{} = state, key, default),
     do: Keyword.get(state.opts, key, default)
-
-  defp ordering(%__MODULE__{} = state), do: Ordering.opts(state.opts)
-
-  # Leo-III `--subsumption trivial | ho-pattern` (`Engine.Subsumption.subsumes?/4`).
-  defp subsumption(%__MODULE__{} = state), do: calculus_opt(state, :subsumption, :matching)
-
-  defp demod_opts(%__MODULE__{} = state),
-    do: [bool_rules: state.higher_order, term_ordering: ordering(state).term_ordering]
 
   defp cutoff(%__MODULE__{} = state, n \\ 1),
     do: %{state | unification_cutoffs: state.unification_cutoffs + n}
@@ -1936,16 +2508,17 @@ defmodule Astraea.Prover do
   defp past_deadline?(_state), do: false
 
   # Pre-unifiers of `pairs` (`Calculus.Unify`), bounded by the strategy options.
-  defp unifiers(%__MODULE__{} = state, pairs, opts \\ []) do
-    bounds =
-      Keyword.merge(
-        [
-          max_depth: calculus_opt(state, :unify_depth, 2),
-          max_unifiers: calculus_opt(state, :unifier_count, 2),
-          max_steps: calculus_opt(state, :unify_steps, 24)
-        ],
-        opts
-      )
+  defp unifiers(%__MODULE__{} = state, pairs), do: unifiers(state, pairs, [])
+
+  defp unifiers(%__MODULE__{} = state, pairs, []) do
+    {arena, next_fvar, substs, cut} =
+      Unify.unifiers(state.arena, pairs, state.next_fvar_id, state.unify_bounds)
+
+    {cutoff(%{state | arena: arena, next_fvar_id: next_fvar}, cut), substs}
+  end
+
+  defp unifiers(%__MODULE__{} = state, pairs, opts) do
+    bounds = Keyword.merge(state.unify_bounds, opts)
 
     {arena, next_fvar, substs, cut} =
       Unify.unifiers(state.arena, pairs, state.next_fvar_id, bounds)
@@ -1953,24 +2526,108 @@ defmodule Astraea.Prover do
     {cutoff(%{state | arena: arena, next_fvar_id: next_fvar}, cut), substs}
   end
 
-  # Unifiers of two literal atoms, modulo the symmetry of a top-level equation.
-  defp atom_unifiers(%__MODULE__{} = state, a1, a2) do
+  defp unifiers_with_constraints(%__MODULE__{} = state, pairs, opts) do
+    bounds = Keyword.merge(state.unify_bounds, opts)
+
+    {arena, next_fvar, substs, constraints, cut} =
+      Unify.unifiers_with_constraints(state.arena, pairs, state.next_fvar_id, bounds)
+
+    {cutoff(%{state | arena: arena, next_fvar_id: next_fvar}, cut), substs, constraints}
+  end
+
+  defp neg_eq_count(arena, lits) do
+    Enum.count(lits, fn
+      {:neg, atom_id} -> match?({@tag_eq, _, _, _, _}, Arena.get_node(arena, atom_id))
+      _ -> false
+    end)
+  end
+
+  defp atom_unifiers_with_constraints(%__MODULE__{} = state, a1, a2, orient, opts) do
     problems =
       case {Arena.get_node(state.arena, a1), Arena.get_node(state.arena, a2)} do
         {{@tag_eq, _, _, l1, r1}, {@tag_eq, _, _, l2, r2}} ->
-          [[{l1, l2}, {r1, r2}], [{l1, r2}, {r1, l2}]]
+          case orient do
+            :direct ->
+              [[{l1, l2}, {r1, r2}]]
+
+            :swapped ->
+              [[{l1, r2}, {r1, l2}]]
+
+            _ ->
+              if l1 == r1 or l2 == r2,
+                do: [[{l1, l2}, {r1, r2}]],
+                else: [[{l1, l2}, {r1, r2}], [{l1, r2}, {r1, l2}]]
+          end
 
         _ ->
           [[{a1, a2}]]
       end
 
-    {state, substs} =
-      Enum.reduce(problems, {state, []}, fn pairs, {st, acc} ->
-        {st, substs} = unifiers(st, pairs)
-        {st, acc ++ substs}
-      end)
+    case problems do
+      [pairs] ->
+        unifiers_with_constraints(state, pairs, opts)
 
-    {state, Enum.uniq(substs)}
+      [p1, p2] ->
+        {st1, s1, c1} = unifiers_with_constraints(state, p1, opts)
+        {st2, s2, c2} = unifiers_with_constraints(st1, p2, opts)
+
+        substs =
+          cond do
+            s1 == [] -> s2
+            s2 == [] -> s1
+            true -> Enum.uniq(s1 ++ s2)
+          end
+
+        constraints =
+          case {c1, c2} do
+            {[], []} -> []
+            {[], _} -> Enum.take(c2, Keyword.get(opts, :max_constrained, 1))
+            {_, []} -> Enum.take(c1, Keyword.get(opts, :max_constrained, 1))
+            _ -> Enum.uniq(c1 ++ c2) |> Enum.take(Keyword.get(opts, :max_constrained, 1))
+          end
+
+        {st2, substs, constraints}
+    end
+  end
+
+  # Unifiers of two literal atoms, modulo the symmetry of a top-level equation.
+  # `orient` (`:single | :direct | :swapped | :both`) avoids attempting an
+  # equation orientation already rejected by fingerprint compatibility.
+  defp atom_unifiers(%__MODULE__{} = state, a1, a2, orient) do
+    problems =
+      case {Arena.get_node(state.arena, a1), Arena.get_node(state.arena, a2)} do
+        {{@tag_eq, _, _, l1, r1}, {@tag_eq, _, _, l2, r2}} ->
+          case orient do
+            :direct ->
+              [[{l1, l2}, {r1, r2}]]
+
+            :swapped ->
+              [[{l1, r2}, {r1, l2}]]
+
+            _ ->
+              if l1 == r1 or l2 == r2,
+                do: [[{l1, l2}, {r1, r2}]],
+                else: [[{l1, l2}, {r1, r2}], [{l1, r2}, {r1, l2}]]
+          end
+
+        _ ->
+          [[{a1, a2}]]
+      end
+
+    case problems do
+      [pairs] ->
+        unifiers(state, pairs)
+
+      [p1, p2] ->
+        {st1, s1} = unifiers(state, p1)
+        {st2, s2} = unifiers(st1, p2)
+
+        cond do
+          s1 == [] -> {st2, s2}
+          s2 == [] -> {st2, s1}
+          true -> {st2, Enum.uniq(s1 ++ s2)}
+        end
+    end
   end
 
   # Search-time clausification (`Calculus.Cnf`) of derived clauses via `:cnf` steps.
@@ -2014,8 +2671,9 @@ defmodule Astraea.Prover do
   # `u(X) = v(X) |- (^ [X]: u(X)) = (^ [X]: v(X))` (e.g., `f @ X = X |- f = (^ [X]: X)`)
   defp try_func_ext_unit(%__MODULE__{} = state, clause_item) do
     with [{:pos, eq_id}] <- MapSet.to_list(clause_item.lits),
-         [{fvar_id, var_ty}] <- MapSet.to_list(clause_item.fvars),
-         {@tag_eq, _, _, lhs, rhs} <- Arena.get_node(state.arena, eq_id) do
+         true <- MapSet.size(clause_item.fvar_ids) == 1,
+         {@tag_eq, _, _, lhs, rhs} <- Arena.get_node(state.arena, eq_id),
+         [{fvar_id, var_ty}] <- MapSet.to_list(clause_fvars(state.arena, clause_item.lits)) do
       {arena, fv_node} = Arena.mk_fvar(state.arena, fvar_id, var_ty)
       {arena, abs_l} = Arena.abstract_subterm(arena, lhs, fv_node, 0)
       {arena, abs_r} = Arena.abstract_subterm(arena, rhs, fv_node, 0)
@@ -2044,17 +2702,142 @@ defmodule Astraea.Prover do
 
   # 1. Equality Resolution: `C \/ ~(s = t)` for every pre-unifier of `s` and `t`
   defp try_immediate_eq_resolution(%__MODULE__{} = state, clause_item) do
-    neg_eqs =
-      Enum.filter(clause_item.lits, fn
-        {:neg, id} -> match?({@tag_eq, _, _, _, _}, Arena.get_node(state.arena, id))
-        _ -> false
-      end)
+    case collect_neg_eqs(:maps.next(:maps.iterator(clause_item.lits.map)), state.arena, []) do
+      [] ->
+        {:cont, state, []}
 
-    each_inference(state, neg_eqs, fn st, {:neg, eq_id} ->
-      {@tag_eq, _, _, lhs, rhs} = Arena.get_node(st.arena, eq_id)
-      {st, substs} = unifiers(st, [{lhs, rhs}], max_unifiers: @eq_res_unifiers)
-      each_inference(st, substs, &eq_resolve(&1, clause_item, lhs, &2))
-    end)
+      neg_eqs ->
+        each_inference(state, neg_eqs, fn st, {:neg, eq_id} ->
+          {@tag_eq, _, _, lhs, rhs} = Arena.get_node(st.arena, eq_id)
+
+          if fast_unifiable?(st.arena, lhs, rhs, 2) do
+            {st, substs} = unifiers(st, [{lhs, rhs}], max_unifiers: @eq_res_unifiers)
+            each_inference(st, substs, &eq_resolve(&1, clause_item, lhs, &2))
+          else
+            {:cont, st, []}
+          end
+        end)
+    end
+  end
+
+  # Zero-allocation, sound syntactic over-approximation of `Unify.unifiers(arena, [{s, t}], ...)`.
+  # Only returns `false` on definite rigid-rigid head/arity clashes (which always fail at depth 0
+  # with 0 cutoffs); flexible heads, lambdas, combinators, bound variables, and deeper subterms
+  # conservatively return `true`.
+  defp fast_unifiable?(_arena, s, s, _depth), do: true
+
+  defp fast_unifiable?(arena, s, t, depth) do
+    {ts, _fs, _ty_s, ls, rs} = Arena.get_node(arena, s)
+    {tt, _ft, _ty_t, lt, rt} = Arena.get_node(arena, t)
+
+    case {ts, tt} do
+      {tag, _} when tag in [@tag_fvar, @tag_lam, @tag_bvar] or tag > @tag_skolem ->
+        true
+
+      {_, tag} when tag in [@tag_fvar, @tag_lam, @tag_bvar] or tag > @tag_skolem ->
+        true
+
+      {@tag_app, @tag_app} ->
+        fast_unifiable_spine?(arena, ls, rs, lt, rt, depth) != :clash
+
+      {@tag_app, _} ->
+        not rigid_app_head?(arena, ls)
+
+      {_, @tag_app} ->
+        not rigid_app_head?(arena, lt)
+
+      {tag1, tag2} when tag1 != tag2 ->
+        false
+
+      {@tag_const, @tag_const} ->
+        false
+
+      {@tag_skolem, @tag_skolem} ->
+        false
+
+      {@tag_not, @tag_not} ->
+        depth == 0 or fast_unifiable?(arena, ls, lt, depth - 1)
+
+      {@tag_or, @tag_or} ->
+        depth == 0 or
+          (fast_unifiable?(arena, ls, lt, depth - 1) and
+             fast_unifiable?(arena, rs, rt, depth - 1))
+
+      {@tag_eq, @tag_eq} ->
+        Arena.type_of(arena, ls) == Arena.type_of(arena, lt) and
+          (depth == 0 or
+             (fast_unifiable?(arena, ls, lt, depth - 1) and
+                fast_unifiable?(arena, rs, rt, depth - 1)))
+
+      {@tag_forall, @tag_forall} ->
+        ls == lt
+    end
+  end
+
+  defp fast_unifiable_spine?(arena, fun1, arg1, fun2, arg2, depth) do
+    case fast_unifiable_heads(arena, fun1, fun2, depth) do
+      :same_rigid when depth > 0 ->
+        if fast_unifiable?(arena, arg1, arg2, depth - 1), do: :same_rigid, else: :clash
+
+      other ->
+        other
+    end
+  end
+
+  defp fast_unifiable_heads(arena, t1, t2, depth) do
+    n1 = Arena.get_node(arena, t1)
+    n2 = Arena.get_node(arena, t2)
+
+    case {n1, n2} do
+      {{@tag_app, _, _, f1, a1}, {@tag_app, _, _, f2, a2}} ->
+        case fast_unifiable_heads(arena, f1, f2, depth) do
+          :same_rigid when depth > 0 ->
+            if fast_unifiable?(arena, a1, a2, depth - 1), do: :same_rigid, else: :clash
+
+          other ->
+            other
+        end
+
+      {{@tag_app, _, _, f1, _}, {tag2, _, _, _, _}} ->
+        if rigid_app_head?(arena, f1) and rigid_head_tag?(tag2), do: :clash, else: :flex
+
+      {{tag1, _, _, _, _}, {@tag_app, _, _, f2, _}} ->
+        if rigid_head_tag?(tag1) and rigid_app_head?(arena, f2), do: :clash, else: :flex
+
+      {{tag1, _, _, _, _}, {tag2, _, _, _, _}} ->
+        cond do
+          not rigid_head_tag?(tag1) or not rigid_head_tag?(tag2) -> :flex
+          t1 == t2 -> :same_rigid
+          true -> :clash
+        end
+    end
+  end
+
+  defp rigid_app_head?(arena, term_id) do
+    case Arena.get_node(arena, term_id) do
+      {@tag_app, _, _, fun, _arg} -> rigid_app_head?(arena, fun)
+      {tag, _, _, _, _} -> rigid_head_tag?(tag)
+    end
+  end
+
+  defp rigid_head_tag?(tag), do: tag in [@tag_const, @tag_skolem]
+
+  defp collect_neg_eqs(:none, _arena, []), do: []
+  defp collect_neg_eqs(:none, _arena, [_] = acc), do: acc
+  defp collect_neg_eqs(:none, _arena, acc), do: :lists.reverse(acc)
+
+  defp collect_neg_eqs({{:neg, id} = lit, _, iter}, arena, acc) do
+    acc =
+      case Arena.get_node(arena, id) do
+        {@tag_eq, _, _, _, _} -> [lit | acc]
+        _ -> acc
+      end
+
+    collect_neg_eqs(:maps.next(iter), arena, acc)
+  end
+
+  defp collect_neg_eqs({_lit, _, iter}, arena, acc) do
+    collect_neg_eqs(:maps.next(iter), arena, acc)
   end
 
   defp eq_resolve(%__MODULE__{} = st, clause_item, lhs, subst) do
@@ -2064,7 +2847,7 @@ defmodule Astraea.Prover do
 
     if MapSet.member?(parent_item.lits, {:neg, eq_uu}) do
       {st, refl_item} =
-        add_step(st, {:refl, st.next_step_id, u_id}, MapSet.new([{:pos, eq_uu}]), 0)
+        add_aux_step(st, {:refl, st.next_step_id, u_id}, MapSet.new([{:pos, eq_uu}]), 0)
 
       resolvent = MapSet.delete(parent_item.lits, {:neg, eq_uu})
 
@@ -2092,7 +2875,7 @@ defmodule Astraea.Prover do
 
   # 2. Factoring: unify two literals of the same polarity in `given`, one of them eligible
   defp try_factoring(%__MODULE__{} = state, clause_item) do
-    eligible = Ordering.eligible(state.arena, clause_item.lits, ordering(state))
+    eligible = item_eligible(state.arena, clause_item, state.ord_opts)
     indexed = Enum.with_index(clause_item.lits)
 
     pairs =
@@ -2100,13 +2883,13 @@ defmodule Astraea.Prover do
           {{pol2, a2} = l2, idx2} <- indexed,
           idx1 < idx2 and pol1 == pol2,
           MapSet.member?(eligible, l1) or MapSet.member?(eligible, l2),
-          atoms_compatible?(state, a1, a2),
-          do: {a1, a2}
+          (orient = atoms_compat_orient(state, clause_item, a1, clause_item, a2)) != :none,
+          do: {a1, a2, orient}
 
-    {state, pairs} = flex_filter(state, pairs, & &1)
+    {state, pairs} = flex_filter(state, pairs, fn {a1, a2, _} -> {a1, a2} end)
 
-    each_inference(state, pairs, fn st, {a1, a2} ->
-      {st, substs} = atom_unifiers(st, a1, a2)
+    each_inference(state, pairs, fn st, {a1, a2, orient} ->
+      {st, substs} = atom_unifiers(st, a1, a2, orient)
 
       each_inference(st, Enum.filter(substs, &(map_size(&1) > 0)), fn st, subst ->
         {st, sub_item} = emit_subst_step(st, clause_item, subst, clause_item.depth + 1)
@@ -2116,8 +2899,7 @@ defmodule Astraea.Prover do
             proved
 
           {:cont, st2, eq_items} ->
-            {st3, fresh_sub} = freshen_clause_item(st2, sub_item)
-            {:cont, st3, [fresh_sub | eq_items]}
+            {:cont, st2, [sub_item | eq_items]}
         end
       end)
     end)
@@ -2177,94 +2959,215 @@ defmodule Astraea.Prover do
   defp try_binary_resolution(%__MODULE__{} = state, given) do
     {state, partners} = resolution_partners(state, given)
 
-    each_inference(
-      state,
-      Enum.filter(state.active, &(partner?(partners, &1) and sos_partner?(state, given, &1))),
-      &resolve_clause_pair(&1, given, &2)
-    )
+    partner_clauses =
+      case partners do
+        :all ->
+          Enum.filter(state.active, &sos_partner?(state, given, &1))
+
+        %MapSet{} ->
+          if MapSet.size(partners) == 0 do
+            []
+          else
+            partners
+            |> MapSet.to_list()
+            |> Enum.sort(:asc)
+            |> Enum.reduce([], fn id, acc ->
+              case Map.get(state.active_by_id, id) do
+                nil -> acc
+                c -> if sos_partner?(state, given, c), do: [c | acc], else: acc
+              end
+            end)
+          end
+      end
+
+    each_inference(state, partner_clauses, &resolve_clause_pair(&1, given, &2))
   end
 
   defp resolve_clause_pair(%__MODULE__{} = state, c1, c2) do
-    # Fingerprints are invariant under renaming: test before freshening `c2`.
-    if resolvable_pairs(state, c1, c2) == [] do
+    if exceeds?(MapSet.size(c1.lits) + MapSet.size(c2.lits) - 2, state.max_clause_lits) do
       {:cont, state, []}
     else
-      {state, c2_disjoint} = ensure_disjoint_fvars(state, c1, c2)
+      # Fingerprints are invariant under renaming: compute pairs once using cached fps.
+      pairs = resolvable_pairs(state, c1, c2)
 
-      {state, lit_pairs} =
-        flex_filter(state, resolvable_pairs(state, c1, c2_disjoint), fn {_, a1, _, a2} ->
-          {a1, a2}
-        end)
+      if pairs == [] do
+        {:cont, state, []}
+      else
+        {state, lit_pairs} =
+          if MapSet.disjoint?(c1.fvar_ids, c2.fvar_ids) do
+            {state, pairs}
+          else
+            {state, c2_disjoint} = freshen_clause_item(state, c2)
+            {state, resolvable_pairs(state, c1, c2_disjoint)}
+          end
 
-      resolve_lit_pairs(state, lit_pairs)
+        {state, lit_pairs} =
+          flex_filter(state, lit_pairs, fn {_, a1, _, a2, _} -> {a1, a2} end)
+
+        resolve_lit_pairs(state, lit_pairs)
+      end
     end
   end
 
   defp resolvable_pairs(%__MODULE__{} = state, c1, c2) do
-    ord = ordering(state)
+    el1 = item_eligible(state.arena, c1, state.ord_opts)
+    el2 = item_eligible(state.arena, c2, state.ord_opts)
 
-    for {pol1, a1} <- Ordering.eligible(state.arena, c1.lits, ord),
-        {pol2, a2} <- Ordering.eligible(state.arena, c2.lits, ord),
+    for {pol1, a1} <- el1,
+        {pol2, a2} <- el2,
         pol1 != pol2,
-        atoms_compatible?(state, a1, a2) do
-      if pol1 == :pos, do: {c1, a1, c2, a2}, else: {c2, a2, c1, a1}
+        (orient = atoms_compat_orient(state, c1, a1, c2, a2)) != :none do
+      if pol1 == :pos, do: {c1, a1, c2, a2, orient}, else: {c2, a2, c1, a1, orient}
     end
   end
 
+  defp item_eligible(_arena, %{eligible: eligible}, _ord), do: eligible
+  defp item_eligible(arena, item, ord), do: Ordering.eligible(arena, item.lits, ord)
+
   defp resolve_lit_pairs(%__MODULE__{} = state, lit_pairs) do
-    each_inference(state, lit_pairs, fn st, {pos_c, pos_atom, neg_c, neg_atom} ->
-      {st, substs} = unify_literals(st, pos_atom, neg_atom)
-      each_inference(st, substs, &resolve_with(&1, pos_c, pos_atom, neg_c, neg_atom, &2))
+    each_inference(state, lit_pairs, fn st, {pos_c, pos_atom, neg_c, neg_atom, orient} ->
+      can_delay? =
+        st.higher_order and st.delayed_unification? and
+          neg_eq_count(st.arena, pos_c.lits) < 2 and
+          neg_eq_count(st.arena, neg_c.lits) < 2
+
+      if can_delay? do
+        {st, substs, constraints} =
+          atom_unifiers_with_constraints(st, pos_atom, neg_atom, orient,
+            max_constraints: 1,
+            max_constrained: 1
+          )
+
+        with {:cont, st, items1} <-
+               each_inference(st, substs, &resolve_with(&1, pos_c, pos_atom, neg_c, neg_atom, &2)),
+             {:cont, st, items2} <-
+               if(constraints == [],
+                 do: {:cont, st, []},
+                 else:
+                   each_inference(st, constraints, fn st, {partial_subst, cpairs} ->
+                     if exceeds?(
+                          MapSet.size(pos_c.lits) + MapSet.size(neg_c.lits) - 2 + length(cpairs),
+                          st.max_clause_lits
+                        ) do
+                       {:cont, st, []}
+                     else
+                       {st, pos_inst, pos_atom_inst} =
+                         apply_subst_if_needed(st, pos_c, partial_subst, pos_atom)
+
+                       {st, neg_inst, neg_atom_inst} =
+                         apply_subst_if_needed(st, neg_c, partial_subst, neg_atom)
+
+                       case resolve_with_constraints(
+                              st,
+                              {pos_inst, pos_atom_inst, neg_inst, neg_atom_inst, cpairs}
+                            ) do
+                         {:cont, st2, [_ | _] = items} ->
+                           {:cont,
+                            %{st2 | delayed_inferences: st2.delayed_inferences + length(items)},
+                            items}
+
+                         other ->
+                           other
+                       end
+                     end
+                   end)
+               ) do
+          {:cont, st, items2 ++ items1}
+        end
+      else
+        {st, substs} = atom_unifiers(st, pos_atom, neg_atom, orient)
+        each_inference(st, substs, &resolve_with(&1, pos_c, pos_atom, neg_c, neg_atom, &2))
+      end
     end)
   end
 
   defp resolve_with(%__MODULE__{} = st, pos_c, pos_atom, neg_c, neg_atom, subst) do
-    depth = max(pos_c.depth, neg_c.depth) + 1
-    {st, pos_inst, pos_atom_inst} = apply_subst_if_needed(st, pos_c, subst, pos_atom)
-    {st, neg_inst, _neg_atom_inst} = apply_subst_if_needed(st, neg_c, subst, neg_atom)
+    pos_rel = relevant_subst(pos_c.fvar_ids, subst)
+    neg_rel = relevant_subst(neg_c.fvar_ids, subst)
 
-    case find_resolvable_atom(st.arena, pos_inst.lits, neg_inst.lits, pos_atom_inst) do
+    {arena, pos_lits, pos_atom_inst} =
+      cond do
+        map_size(pos_rel) == 0 ->
+          {st.arena, pos_c.lits, pos_atom}
+
+        MapSet.size(pos_c.lits) == 1 ->
+          {ar, pa_inst} = Arena.subst_fvar(st.arena, pos_atom, pos_rel)
+          {ar, MapSet.new([{:pos, pa_inst}]), pa_inst}
+
+        true ->
+          {ar, pa_inst} = Arena.subst_fvar(st.arena, pos_atom, pos_rel)
+          {ar, pl} = subst_clause_lits(ar, pos_c.lits, pos_rel, pos_atom, pa_inst)
+          {ar, pl, pa_inst}
+      end
+
+    {arena, neg_lits} =
+      cond do
+        map_size(neg_rel) == 0 ->
+          {arena, neg_c.lits}
+
+        MapSet.size(neg_c.lits) == 1 ->
+          {ar, na_inst} = Arena.subst_fvar(arena, neg_atom, neg_rel)
+          {ar, MapSet.new([{:neg, na_inst}])}
+
+        true ->
+          Enum.reduce(neg_c.lits, {arena, MapSet.new()}, fn {pol, id}, {ar, acc} ->
+            {ar, id2} = Arena.subst_fvar(ar, id, neg_rel)
+            {ar, MapSet.put(acc, {pol, id2})}
+          end)
+      end
+
+    case find_resolvable_atom(arena, pos_lits, neg_lits, pos_atom_inst) do
       {:ok, arena, resolve_atom, pos_lit, neg_lit} ->
-        st = %{st | arena: arena}
-
         resolvent =
-          MapSet.union(
-            MapSet.delete(pos_inst.lits, pos_lit),
-            MapSet.delete(neg_inst.lits, neg_lit)
-          )
+          cond do
+            MapSet.size(pos_lits) == 1 ->
+              MapSet.delete(neg_lits, neg_lit)
 
-        guards = MapSet.union(pos_inst.guards, neg_inst.guards)
+            MapSet.size(neg_lits) == 1 ->
+              MapSet.delete(pos_lits, pos_lit)
 
-        {st, res_item} =
-          add_step(
-            st,
-            {:resolve, st.next_step_id, pos_inst.id, neg_inst.id, {:pos, resolve_atom}},
-            resolvent,
-            depth,
-            guards
-          )
+            true ->
+              MapSet.union(
+                MapSet.delete(pos_lits, pos_lit),
+                MapSet.delete(neg_lits, neg_lit)
+              )
+          end
 
-        if MapSet.size(resolvent) == 0 do
-          handle_empty_clause(st, res_item)
+        if MapSet.size(resolvent) > 0 and tautology_clause?(arena, resolvent) do
+          {:cont, %{st | arena: arena}, []}
         else
-          case try_immediate_eq_resolution(st, res_item) do
-            {:proved, _, _} = proved ->
-              proved
+          depth = max(pos_c.depth, neg_c.depth) + 1
+          st = %{st | arena: arena}
+          {st, pos_inst} = commit_aux_subst(st, pos_c, pos_rel, pos_lits)
+          {st, neg_inst} = commit_aux_subst(st, neg_c, neg_rel, neg_lits)
+          guards = MapSet.union(pos_inst.guards, neg_inst.guards)
 
-            {:cont, st2, eq_items} ->
-              {st3, res_fresh} = freshen_clause_item(st2, res_item)
-              {:cont, st3, [res_fresh | eq_items]}
+          {st, res_item} =
+            add_step(
+              st,
+              {:resolve, st.next_step_id, pos_inst.id, neg_inst.id, {:pos, resolve_atom}},
+              resolvent,
+              depth,
+              guards
+            )
+
+          if MapSet.size(resolvent) == 0 do
+            handle_empty_clause(st, res_item)
+          else
+            case try_immediate_eq_resolution(st, res_item) do
+              {:proved, _, _} = proved ->
+                proved
+
+              {:cont, st2, eq_items} ->
+                {:cont, st2, [res_item | eq_items]}
+            end
           end
         end
 
       :error ->
-        {:cont, st, []}
+        {:cont, %{st | arena: arena}, []}
     end
   end
-
-  # Huet pre-unifiers of two complementary atoms (subsumes the former constant-predicate
-  # abstraction `F @ a = q  ~>  F := ^ [_]: q`, which is an imitation).
-  defp unify_literals(%__MODULE__{} = state, a1, a2), do: atom_unifiers(state, a1, a2)
 
   defp find_resolvable_atom(%Arena{} = arena, pos_lits, neg_lits, atom_id) do
     cond do
@@ -2299,8 +3202,30 @@ defmodule Astraea.Prover do
   defp try_superposition(%__MODULE__{} = state, given) do
     {state, into_active, from_active} = paramod_partners(state, given)
 
-    each_inference(state, Enum.filter(state.active, &sos_partner?(state, given, &1)), fn st,
-                                                                                         active_c ->
+    partner_clauses =
+      case {into_active, from_active} do
+        {a, b} when a == :all or b == :all ->
+          Enum.filter(state.active, &sos_partner?(state, given, &1))
+
+        {%MapSet{} = into, %MapSet{} = from} ->
+          all_ids = MapSet.union(into, from)
+
+          if MapSet.size(all_ids) == 0 do
+            []
+          else
+            all_ids
+            |> MapSet.to_list()
+            |> Enum.sort(:asc)
+            |> Enum.reduce([], fn id, acc ->
+              case Map.get(state.active_by_id, id) do
+                nil -> acc
+                c -> if sos_partner?(state, given, c), do: [c | acc], else: acc
+              end
+            end)
+          end
+      end
+
+    each_inference(state, partner_clauses, fn st, active_c ->
       with {:cont, st, items1} <-
              maybe_paramod(st, partner?(into_active, active_c), given, active_c),
            {:cont, st, items2} <-
@@ -2317,40 +3242,97 @@ defmodule Astraea.Prover do
 
   defp paramod_directed(%__MODULE__{} = state, eq_clause, target_clause) do
     if MapSet.size(eq_clause.lits) > 2 or
-         MapSet.size(eq_clause.lits) + MapSet.size(target_clause.lits) - 1 > state.max_clause_lits do
+         exceeds?(
+           MapSet.size(eq_clause.lits) + MapSet.size(target_clause.lits) - 1,
+           state.max_clause_lits
+         ) do
       {:cont, state, []}
     else
-      ord = ordering(state)
-      eq_eligible = Ordering.eligible(state.arena, eq_clause.lits, ord)
-      sides = paramod_sides(state, eq_clause, eq_eligible)
+      sides = item_paramod_sides(state, eq_clause)
 
       if sides == [] do
         {:cont, state, []}
       else
         {state, target_disjoint} = ensure_disjoint_fvars(state, eq_clause, target_clause)
-        target_eligible = Ordering.eligible(state.arena, target_disjoint.lits, ord)
-        state = cutoff(state, skipped_flex_targets(state, target_eligible))
+        target_eligible = item_eligible(state.arena, target_disjoint, state.ord_opts)
+        fp? = state.fingerprints?
+
+        {state, target_subs_list} =
+          case target_disjoint do
+            %{subterms_by_atom: sub_map, skipped_flex_eligible: skipped} ->
+              {cutoff(state, skipped),
+               for({pol, target_atom} <- target_eligible, do: {pol, target_atom, Map.fetch!(sub_map, target_atom)})}
+
+            _ ->
+              {subs_list, skipped} =
+                Enum.reduce(target_eligible, {[], 0}, fn {pol, target_atom}, {acc, sk} ->
+                  {subs, s} =
+                    atom_subterms_and_flex(
+                      state.arena,
+                      target_atom,
+                      state.green_targets?,
+                      state.paramod_flex?,
+                      fp?
+                    )
+
+                  {[{pol, target_atom, subs} | acc], sk + s}
+                end)
+
+              {cutoff(state, skipped), subs_list}
+          end
 
         candidates =
-          for {eq_id, from_term, to_term} <- sides,
-              {pol, target_atom} <- target_eligible,
-              subterm_id <- non_var_subterms(state, target_atom),
-              Arena.type_of(state.arena, subterm_id) == Arena.type_of(state.arena, from_term),
-              terms_compatible?(state, from_term, subterm_id) do
+          for {eq_id, from_term, to_term, from_ty, from_fp} <- sides,
+              {pol, target_atom, subs} <- target_subs_list,
+              {subterm_id, sub_ty, sub_fp} <- subs,
+              sub_ty == from_ty,
+              not fp? or FingerprintIndex.compatible?(:unify, from_fp, sub_fp) do
             {eq_id, from_term, to_term, pol, target_atom, subterm_id}
           end
+
+        can_delay? =
+          state.higher_order and state.delayed_unification? and
+            neg_eq_count(state.arena, eq_clause.lits) < 2 and
+            neg_eq_count(state.arena, target_disjoint.lits) < 2
 
         with {:cont, state, items} <-
                each_inference(state, candidates, fn st,
                                                     {_eq, from_term, _to, _pol, _ta, subterm_id} =
                                                       cand ->
-                 {st, substs} = unifiers(st, [{from_term, subterm_id}])
+                 if can_delay? do
+                   {st, substs, constraints} =
+                     unifiers_with_constraints(st, [{from_term, subterm_id}],
+                       max_constraints: 1,
+                       max_constrained: 1
+                     )
 
-                 each_inference(
-                   st,
-                   substs,
-                   &paramod_with(&1, eq_clause, target_disjoint, cand, &2)
-                 )
+                   with {:cont, st, items1} <-
+                          each_inference(
+                            st,
+                            substs,
+                            &paramod_with(&1, eq_clause, target_disjoint, cand, &2)
+                          ),
+                        {:cont, st, items2} <-
+                          if(constraints == [],
+                            do: {:cont, st, []},
+                            else:
+                              each_inference(
+                                st,
+                                constraints,
+                                &paramod_with_constraints(&1, eq_clause, target_disjoint, cand, &2)
+                              )
+                          ) do
+                     {:cont, st, items2 ++ items1}
+                   end
+                 else
+                   {st, substs} = unifiers(st, [{from_term, subterm_id}])
+
+                   each_inference(
+                     st,
+                     substs,
+                     &paramod_with(&1, eq_clause, target_disjoint, cand, &2)
+                   )
+                 end
                end),
              {:cont, state, fluid_items} <-
                fluid_sup(state, eq_clause, target_disjoint, sides, target_eligible) do
@@ -2360,171 +3342,458 @@ defmodule Astraea.Prover do
     end
   end
 
+  defp item_paramod_sides(_state, %{paramod_sides: sides}), do: sides
+
+  defp item_paramod_sides(%__MODULE__{} = state, eq_clause) do
+    eq_eligible = item_eligible(state.arena, eq_clause, state.ord_opts)
+    paramod_sides(state, eq_clause, eq_eligible)
+  end
+
   # FluidSup (`Calculus.Fluid`): rewrites inside applied free variables `Y us` by
   # binding `Y` so that the instance contains the rewritten side.
+  defp fluid_sup(%__MODULE__{fluid_sup?: false} = state, _eq, _target, _sides, _el),
+    do: {:cont, state, []}
+
   defp fluid_sup(%__MODULE__{} = state, eq_clause, target_disjoint, sides, target_eligible) do
-    if calculus_opt(state, :fluid_sup, false) do
-      candidates =
-        for {eq_id, from_term, to_term} <- sides,
-            {pol, target_atom} <- target_eligible,
-            subterm_id <- collect_subterms(state.arena, target_atom, MapSet.new()),
-            Fluid.fluid?(state.arena, subterm_id) do
-          {eq_id, from_term, to_term, pol, target_atom, subterm_id}
+    candidates =
+      for {eq_id, from_term, to_term, _ty, _fp} <- sides,
+          {pol, target_atom} <- target_eligible,
+          subterm_id <- collect_subterms(state.arena, target_atom, MapSet.new()),
+          Fluid.fluid?(state.arena, subterm_id) do
+        {eq_id, from_term, to_term, pol, target_atom, subterm_id}
+      end
+
+    candidates
+    |> Enum.take(state.fluid_max)
+    |> then(
+      &each_inference(state, &1, fn st, {_eq, from_term, _, _, _, subterm_id} = cand ->
+        case Fluid.binding(st.arena, st.next_fvar_id, subterm_id, from_term) do
+          {:ok, arena, next_fvar, subst} ->
+            st = %{
+              st
+              | arena: arena,
+                next_fvar_id: next_fvar,
+                fluid_inferences: st.fluid_inferences + 1
+            }
+
+            paramod_with(st, eq_clause, target_disjoint, cand, subst)
+
+          :error ->
+            {:cont, st, []}
         end
-
-      candidates
-      |> Enum.take(calculus_opt(state, :fluid_max, 8))
-      |> then(
-        &each_inference(state, &1, fn st, {_eq, from_term, _, _, _, subterm_id} = cand ->
-          case Fluid.binding(st.arena, st.next_fvar_id, subterm_id, from_term) do
-            {:ok, arena, next_fvar, subst} ->
-              st = %{
-                st
-                | arena: arena,
-                  next_fvar_id: next_fvar,
-                  fluid_inferences: st.fluid_inferences + 1
-              }
-
-              paramod_with(st, eq_clause, target_disjoint, cand, subst)
-
-            :error ->
-              {:cont, st, []}
-          end
-        end)
-      )
-    else
-      {:cont, state, []}
-    end
+      end)
+    )
   end
 
   defp paramod_with(%__MODULE__{} = st, eq_clause, target_disjoint, cand, subst) do
     {eq_id, from_term, to_term, pol, target_atom, _subterm_id} = cand
-    depth = max(eq_clause.depth, target_disjoint.depth) + 1
+    eq_rel = relevant_subst(eq_clause.fvar_ids, subst)
 
-    {st, eq_inst, eq_atom_inst} = apply_subst_if_needed(st, eq_clause, subst, eq_id)
-
-    {st, target_inst, target_atom_inst} =
-      apply_subst_if_needed(st, target_disjoint, subst, target_atom)
-
-    {arena, from_inst} = Arena.subst_fvar(st.arena, from_term, subst)
-    {arena, to_inst} = Arena.subst_fvar(arena, to_term, subst)
-    {arena, rep_raw} = ProofChecker.replace_subterm(arena, target_atom_inst, from_inst, to_inst)
-    {arena, rewritten_atom} = Arena.beta_eta_norm(arena, rep_raw)
-    st = %{st | arena: arena}
-
-    is_bool_eq = elem(Arena.get_node(st.arena, eq_atom_inst), 0) != 6
-
-    {st, eq_parent_inst, eq_atom_for_paramod} =
-      if is_bool_eq do
-        {arena, true_const} = Arena.mk_const(st.arena, "$true", :o)
-        {arena, eq} = Arena.mk_eq(arena, eq_atom_inst, true_const)
-        step = {:cnf, st.next_step_id, eq_inst.id, {:pos, eq_atom_inst}, :lift_bool}
-
-        {st, lifted} =
-          add_step(
-            %{st | arena: arena},
-            step,
-            MapSet.new([{:pos, eq}]),
-            eq_clause.depth,
-            eq_inst.guards
-          )
-
-        {st, lifted, eq}
+    {arena, from_inst, to_inst} =
+      if map_size(eq_rel) == 0 do
+        {st.arena, from_term, to_term}
       else
-        {st, eq_inst, eq_atom_inst}
+        {ar, fi} = Arena.subst_fvar(st.arena, from_term, eq_rel)
+        {ar, ti} = Arena.subst_fvar(ar, to_term, eq_rel)
+        {ar, fi, ti}
       end
 
-    if rewritten_atom != target_atom_inst and
-         MapSet.member?(eq_parent_inst.lits, {:pos, eq_atom_for_paramod}) and
-         MapSet.member?(target_inst.lits, {pol, target_atom_inst}) and
-         paramod_ordered?(st, {from_inst, to_inst}, {eq_inst, eq_atom_inst}, target_inst, {
-           pol,
-           target_atom_inst
-         }) do
-      new_lits =
-        MapSet.union(
-          MapSet.delete(eq_parent_inst.lits, {:pos, eq_atom_for_paramod}),
-          MapSet.delete(target_inst.lits, {pol, target_atom_inst})
-        )
-        |> MapSet.put({pol, rewritten_atom})
-
-      step =
-        {:paramod, st.next_step_id, eq_parent_inst.id, target_inst.id, eq_atom_for_paramod,
-         {pol, target_atom_inst}, {pol, rewritten_atom}}
-
-      guards = MapSet.union(eq_parent_inst.guards, target_inst.guards)
-      {st, para_item} = add_step(st, step, new_lits, depth, guards)
-      {st, para_item} = eliminate_truth_literals(st, para_item)
-
-      cond do
-        MapSet.size(para_item.lits) == 0 ->
-          handle_empty_clause(st, para_item)
-
-        tautology_clause?(st.arena, para_item.lits) ->
-          {:cont, st, []}
-
-        true ->
-          case try_immediate_eq_resolution(st, para_item) do
-            {:proved, _, _} = proved ->
-              proved
-
-            {:cont, st2, eq_items} ->
-              {st3, para_fresh} = freshen_clause_item(st2, para_item)
-              {:cont, st3, [para_fresh | eq_items]}
-          end
-      end
+    # Early ordering check #1 before instantiating the remaining literals or rewriting.
+    if st.ord_opts.ordered and 1 not in st.no_ord_check and
+         Ordering.compare_terms(arena, to_inst, from_inst, st.ord_opts) == :gt do
+      {:cont, %{st | arena: arena}, []}
     else
+      target_rel = relevant_subst(target_disjoint.fvar_ids, subst)
+
+      {arena, target_atom_inst} =
+        if map_size(target_rel) == 0,
+          do: {arena, target_atom},
+          else: Arena.subst_fvar(arena, target_atom, target_rel)
+
+      {arena, rep_raw} = ProofChecker.replace_subterm(arena, target_atom_inst, from_inst, to_inst)
+      {arena, rewritten_atom} = Arena.beta_eta_norm(arena, rep_raw)
+
+      if rewritten_atom == target_atom_inst do
+        {:cont, %{st | arena: arena}, []}
+      else
+        {arena, eq_lits, eq_atom_inst} =
+          if map_size(eq_rel) == 0 do
+            {arena, eq_clause.lits, eq_id}
+          else
+            {ar, ea_inst} =
+              cond do
+                eq_id == from_term ->
+                  {arena, from_inst}
+
+                from_inst == from_term and to_inst == to_term ->
+                  {arena, eq_id}
+
+                true ->
+                  {@tag_eq, _, _, lhs, _rhs} = Arena.get_node(arena, eq_id)
+
+                  {l_i, r_i} =
+                    if lhs == from_term, do: {from_inst, to_inst}, else: {to_inst, from_inst}
+
+                  {ar2, l_n} = Arena.beta_eta_norm(arena, l_i)
+                  {ar2, r_n} = Arena.beta_eta_norm(ar2, r_i)
+                  Arena.mk_eq(ar2, l_n, r_n)
+              end
+
+            {ar, el} =
+              if MapSet.size(eq_clause.lits) == 1 do
+                {ar, MapSet.new([{:pos, ea_inst}])}
+              else
+                subst_clause_lits(ar, eq_clause.lits, eq_rel, eq_id, ea_inst)
+              end
+
+            {ar, el, ea_inst}
+          end
+
+        {arena, target_lits} =
+          cond do
+            map_size(target_rel) == 0 ->
+              {arena, target_disjoint.lits}
+
+            MapSet.size(target_disjoint.lits) == 1 ->
+              {arena, MapSet.new([{pol, target_atom_inst}])}
+
+            true ->
+              subst_clause_lits(
+                arena,
+                target_disjoint.lits,
+                target_rel,
+                target_atom,
+                target_atom_inst
+              )
+          end
+
+        if MapSet.member?(eq_lits, {:pos, eq_atom_inst}) and
+             MapSet.member?(target_lits, {pol, target_atom_inst}) and
+             paramod_ordered_lits?(
+               st,
+               arena,
+               eq_lits,
+               eq_atom_inst,
+               target_lits,
+               {pol, target_atom_inst}
+             ) do
+          new_lits =
+            cond do
+              MapSet.size(eq_lits) == 1 and MapSet.size(target_lits) == 1 ->
+                MapSet.new([{pol, rewritten_atom}])
+
+              MapSet.size(eq_lits) == 1 ->
+                target_lits
+                |> MapSet.delete({pol, target_atom_inst})
+                |> MapSet.put({pol, rewritten_atom})
+
+              MapSet.size(target_lits) == 1 ->
+                eq_lits
+                |> MapSet.delete({:pos, eq_atom_inst})
+                |> MapSet.put({pol, rewritten_atom})
+
+              true ->
+                MapSet.union(
+                  MapSet.delete(eq_lits, {:pos, eq_atom_inst}),
+                  MapSet.delete(target_lits, {pol, target_atom_inst})
+                )
+                |> MapSet.put({pol, rewritten_atom})
+            end
+
+          if (MapSet.size(new_lits) > 0 and tautology_clause?(arena, new_lits)) or
+               exceeds?(MapSet.size(new_lits), st.max_clause_lits) do
+            {:cont, %{st | arena: arena}, []}
+          else
+            depth = max(eq_clause.depth, target_disjoint.depth) + 1
+            is_bool_eq = elem(Arena.get_node(arena, eq_atom_inst), 0) != @tag_eq
+            st = %{st | arena: arena}
+            {st, eq_inst} = commit_aux_subst(st, eq_clause, eq_rel, eq_lits)
+            {st, target_inst} = commit_aux_subst(st, target_disjoint, target_rel, target_lits)
+
+            {st, eq_parent_inst, eq_atom_for_paramod} =
+              if is_bool_eq do
+                {arena, true_const} = Arena.mk_const(st.arena, "$true", :o)
+                {arena, eq} = Arena.mk_eq(arena, eq_atom_inst, true_const)
+                step = {:cnf, st.next_step_id, eq_inst.id, {:pos, eq_atom_inst}, :lift_bool}
+
+                {st, lifted} =
+                  add_aux_step(
+                    %{st | arena: arena},
+                    step,
+                    MapSet.new([{:pos, eq}]),
+                    eq_clause.depth,
+                    eq_inst.guards
+                  )
+
+                {st, lifted, eq}
+              else
+                {st, eq_inst, eq_atom_inst}
+              end
+
+            step =
+              {:paramod, st.next_step_id, eq_parent_inst.id, target_inst.id, eq_atom_for_paramod,
+               {pol, target_atom_inst}, {pol, rewritten_atom}}
+
+            guards = MapSet.union(eq_parent_inst.guards, target_inst.guards)
+            {st, para_item} = add_step(st, step, new_lits, depth, guards)
+            {st, para_item} = eliminate_truth_literals(st, para_item)
+
+            cond do
+              MapSet.size(para_item.lits) == 0 ->
+                handle_empty_clause(st, para_item)
+
+              tautology_clause?(st.arena, para_item.lits) ->
+                {:cont, st, []}
+
+              true ->
+                case try_immediate_eq_resolution(st, para_item) do
+                  {:proved, _, _} = proved ->
+                    proved
+
+                  {:cont, st2, eq_items} ->
+                    {:cont, st2, [para_item | eq_items]}
+                end
+            end
+          end
+        else
+          {:cont, %{st | arena: arena}, []}
+        end
+      end
+    end
+  end
+
+  defp paramod_with_constraints(
+         %__MODULE__{} = st,
+         eq_clause,
+         target_disjoint,
+         {eq_id, from_term, _to_term, pol, target_atom, subterm_id},
+         {partial_subst, cpairs}
+       ) do
+    if exceeds?(
+         MapSet.size(eq_clause.lits) + MapSet.size(target_disjoint.lits) - 1 + length(cpairs),
+         st.max_clause_lits
+       ) do
       {:cont, st, []}
+    else
+      eq_rel = relevant_subst(eq_clause.fvar_ids, partial_subst)
+      target_rel = relevant_subst(target_disjoint.fvar_ids, partial_subst)
+
+      {st, eq_inst, eq_atom_inst, from_inst} =
+        if map_size(eq_rel) == 0 do
+          {st, eq_clause, eq_id, from_term}
+        else
+          {ar, fi} = Arena.subst_fvar(st.arena, from_term, eq_rel)
+
+          {ar, ea_inst} =
+            if eq_id == from_term, do: {ar, fi}, else: Arena.subst_fvar(ar, eq_id, eq_rel)
+
+          {ar, el} = subst_clause_lits(ar, eq_clause.lits, eq_rel, eq_id, ea_inst)
+          {st, eq_i} = commit_aux_subst(%{st | arena: ar}, eq_clause, eq_rel, el)
+          {st, eq_i, ea_inst, fi}
+        end
+
+      {st, target_inst, target_atom_inst, subterm_inst} =
+        if map_size(target_rel) == 0 do
+          {st, target_disjoint, target_atom, subterm_id}
+        else
+          {ar, ta_inst} = Arena.subst_fvar(st.arena, target_atom, target_rel)
+
+          {ar, sub_inst} =
+            if subterm_id == target_atom,
+              do: {ar, ta_inst},
+              else: Arena.subst_fvar(ar, subterm_id, target_rel)
+
+          {ar, tl} = subst_clause_lits(ar, target_disjoint.lits, target_rel, target_atom, ta_inst)
+          {st, tgt_i} = commit_aux_subst(%{st | arena: ar}, target_disjoint, target_rel, tl)
+          {st, tgt_i, ta_inst, sub_inst}
+        end
+
+      if MapSet.member?(eq_inst.lits, {:pos, eq_atom_inst}) and
+           MapSet.member?(target_inst.lits, {pol, target_atom_inst}) do
+        eq_lifted =
+          case Arena.get_node(st.arena, eq_atom_inst) do
+            {@tag_eq, _, _, lhs, rhs} ->
+              cond do
+                lhs == from_inst -> {:ok, st, eq_inst, eq_atom_inst, :lhs}
+                rhs == from_inst -> {:ok, st, eq_inst, eq_atom_inst, :rhs}
+                true -> :error
+              end
+
+            _ ->
+              {ar, true_const} = Arena.mk_const(st.arena, "$true", :o)
+              {ar, lifted_eq} = Arena.mk_eq(ar, eq_atom_inst, true_const)
+              step = {:cnf, st.next_step_id, eq_inst.id, {:pos, eq_atom_inst}, :lift_bool}
+
+              {st, lifted} =
+                add_aux_step(
+                  %{st | arena: ar},
+                  step,
+                  MapSet.new([{:pos, lifted_eq}]),
+                  eq_clause.depth,
+                  eq_inst.guards
+                )
+
+              {:ok, st, lifted, lifted_eq, :lhs}
+          end
+
+        case eq_lifted do
+          :error ->
+            {:cont, st, []}
+
+          {:ok, st, eq_inst, eq_atom_inst, side} ->
+            depth = max(eq_clause.depth, target_disjoint.depth) + 1
+            guards = MapSet.union(eq_inst.guards, target_inst.guards)
+
+            {st, {eq_cur, eq_atom_cur}, {tgt_cur, tgt_atom_cur}, subterm_cur} =
+              Enum.reduce(
+                cpairs,
+                {st, {eq_inst, eq_atom_inst}, {target_inst, target_atom_inst}, subterm_inst},
+                fn {s0, t0}, {st, eq_pair, tgt_pair, sub_cur} ->
+                  {s, t} =
+                    if Terms.subterm?(st.arena, t0, s0) and not Terms.subterm?(st.arena, s0, t0),
+                      do: {t0, s0},
+                      else: {s0, t0}
+
+                  {arena, eq} = Arena.mk_eq(st.arena, s, t)
+                  {arena, eq_eq} = Arena.mk_eq(arena, eq, eq)
+                  refl_step = {:refl, st.next_step_id, eq}
+
+                  {st, refl} =
+                    add_aux_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
+
+                  taut_step = {:cnf, st.next_step_id, refl.id, {:pos, eq_eq}, {:bool_eq, :left}}
+                  {st, taut} = add_aux_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
+
+                  {st, eq_pair} =
+                    rewrite_constraint_side(st, taut, eq, s, t, :pos, eq_pair, depth, guards)
+
+                  {st, tgt_pair} =
+                    rewrite_constraint_side(st, taut, eq, s, t, pol, tgt_pair, depth, guards)
+
+                  {arena, sub_rep} = ProofChecker.replace_subterm(st.arena, sub_cur, s, t)
+                  {arena, sub_next} = Arena.beta_eta_norm(arena, sub_rep)
+                  {%{st | arena: arena}, eq_pair, tgt_pair, sub_next}
+                end
+              )
+
+            with true <- MapSet.member?(eq_cur.lits, {:pos, eq_atom_cur}),
+                 true <- MapSet.member?(tgt_cur.lits, {pol, tgt_atom_cur}),
+                 {@tag_eq, _, _, lhs_after, rhs_after} <- Arena.get_node(st.arena, eq_atom_cur),
+                 {from_after, to_after} =
+                   if(side == :lhs, do: {lhs_after, rhs_after}, else: {rhs_after, lhs_after}),
+                 true <- from_after == subterm_cur do
+              {arena, rep_raw} =
+                ProofChecker.replace_subterm(st.arena, tgt_atom_cur, from_after, to_after)
+
+              {arena, rewritten_atom} = Arena.beta_eta_norm(arena, rep_raw)
+              st = %{st | arena: arena}
+
+              if rewritten_atom == tgt_atom_cur do
+                {:cont, st, []}
+              else
+                new_lits =
+                  MapSet.union(
+                    MapSet.delete(eq_cur.lits, {:pos, eq_atom_cur}),
+                    MapSet.delete(tgt_cur.lits, {pol, tgt_atom_cur})
+                  )
+                  |> MapSet.put({pol, rewritten_atom})
+
+                if (MapSet.size(new_lits) > 0 and tautology_clause?(st.arena, new_lits)) or
+                     exceeds?(MapSet.size(new_lits), st.max_clause_lits) do
+                  {:cont, st, []}
+                else
+                  step =
+                    {:paramod, st.next_step_id, eq_cur.id, tgt_cur.id, eq_atom_cur,
+                     {pol, tgt_atom_cur}, {pol, rewritten_atom}}
+
+                  {st, para_item} = add_step(st, step, new_lits, depth, guards)
+                  {st, para_item} = eliminate_truth_literals(st, para_item)
+                  st = %{st | delayed_inferences: st.delayed_inferences + 1}
+
+                  cond do
+                    MapSet.size(para_item.lits) == 0 ->
+                      handle_empty_clause(st, para_item)
+
+                    tautology_clause?(st.arena, para_item.lits) ->
+                      {:cont, st, []}
+
+                    true ->
+                      {:cont, st, [para_item]}
+                  end
+                end
+              end
+            else
+              _ -> {:cont, st, []}
+            end
+        end
+      else
+        {:cont, st, []}
+      end
     end
   end
 
   # Leo-III's ordering restrictions after unification (`Control.scala` paramodulation):
-  # (1) the instance of the rewritten side must not be smaller than its replacement,
+  # (1) the instance of the rewritten side must not be smaller than its replacement
+  # (checked early in `paramod_with/5`),
   # (2) a positive target literal and (3) the equation literal must stay maximal in
   # their instantiated clauses. Only with `:ordered`; `no_ord_check: [1, 2, 3]`
   # (Leo-III `--noOrdCheck1` ... `--noOrdCheck3`) skips single checks. The kernel
   # does not depend on them, they only prune the search.
-  defp paramod_ordered?(
-         %__MODULE__{} = st,
-         {from_inst, to_inst},
-         {eq_inst, eq_lit_atom},
-         target,
+  defp paramod_ordered_lits?(
+         %__MODULE__{ord_opts: %{ordered: false}},
+         _arena,
+         _eq_lits,
+         _eq_lit_atom,
+         _target_lits,
+         _lit
+       ),
+       do: true
+
+  defp paramod_ordered_lits?(
+         %__MODULE__{ord_opts: ord, no_ord_check: skip},
+         arena,
+         eq_lits,
+         eq_lit_atom,
+         target_lits,
          lit
        ) do
-    ord = ordering(st)
-    skip = calculus_opt(st, :no_ord_check, [])
-
-    not ord.ordered or
-      ((1 in skip or Ordering.compare_terms(st.arena, to_inst, from_inst, ord) != :gt) and
-         (2 in skip or elem(lit, 0) == :neg or maximal_lit?(st.arena, target.lits, lit, ord)) and
-         (3 in skip or maximal_lit?(st.arena, eq_inst.lits, {:pos, eq_lit_atom}, ord)))
+    (2 in skip or elem(lit, 0) == :neg or maximal_lit?(arena, target_lits, lit, ord)) and
+      (3 in skip or maximal_lit?(arena, eq_lits, {:pos, eq_lit_atom}, ord))
   end
 
-  defp maximal_lit?(arena, lits, lit, ord),
-    do: not Enum.any?(lits, &(Ordering.compare(arena, &1, lit, ord.term_ordering) == :gt))
+  defp maximal_lit?(arena, lits, lit, ord) do
+    MapSet.size(lits) <= 1 or
+      not Enum.any?(lits, &(Ordering.compare(arena, &1, lit, ord.term_ordering) == :gt))
+  end
 
-  # Oriented rewrite sides `{eq_atom, from, to}` of the eligible positive equations.
+  # Oriented rewrite sides `{eq_atom, from, to, from_ty, from_fp}` of the eligible positive equations.
   defp paramod_sides(%__MODULE__{} = state, eq_clause, eligible) do
+    arena = state.arena
+    fp? = state.fingerprints?
+
     eq_sides =
       for {:pos, eq_id} = lit <- eq_clause.lits,
           MapSet.member?(eligible, lit),
-          {@tag_eq, _, _, lhs, rhs} <- [Arena.get_node(state.arena, eq_id)],
+          {@tag_eq, _, _, lhs, rhs} <- [Arena.get_node(arena, eq_id)],
           {from_term, to_term} <- orient_equation(state, lhs, rhs),
-          not fvar_node?(state.arena, from_term),
-          do: {eq_id, from_term, to_term}
+          not fvar_node?(arena, from_term) do
+        fp = if fp?, do: FingerprintIndex.fingerprint(arena, from_term), else: nil
+        {eq_id, from_term, to_term, Arena.type_of(arena, from_term), fp}
+      end
 
     bool_sides =
       if state.higher_order and MapSet.size(eq_clause.lits) == 1 do
         case hd(MapSet.to_list(eq_clause.lits)) do
           {:pos, atom_id} = lit ->
             if MapSet.member?(eligible, lit) and
-                 Arena.type_of(state.arena, atom_id) == Arena.ty_o() and
-                 elem(Arena.get_node(state.arena, atom_id), 0) != 6 and
-                 not fvar_node?(state.arena, atom_id) do
-              true_const = Arena.lookup_const(state.arena, "$true", :o)
+                 Arena.type_of(arena, atom_id) == Arena.ty_o() and
+                 elem(Arena.get_node(arena, atom_id), 0) != @tag_eq and
+                 not fvar_node?(arena, atom_id) do
+              true_const = Arena.lookup_const(arena, "$true", :o)
 
               if true_const do
-                [{atom_id, atom_id, true_const}]
+                fp = if fp?, do: FingerprintIndex.fingerprint(arena, atom_id), else: nil
+                [{atom_id, atom_id, true_const, Arena.ty_o(), fp}]
               else
                 []
               end
@@ -2543,7 +3812,7 @@ defmodule Astraea.Prover do
   end
 
   defp orient_equation(%__MODULE__{} = state, lhs, rhs) do
-    case Ordering.compare_terms(state.arena, lhs, rhs, ordering(state)) do
+    case Ordering.compare_terms(state.arena, lhs, rhs, state.ord_opts) do
       :gt -> [{lhs, rhs}]
       :lt -> [{rhs, lhs}]
       :eq -> []
@@ -2555,78 +3824,157 @@ defmodule Astraea.Prover do
     match?({@tag_fvar, _, _, _, _}, Arena.get_node(arena, term_id))
   end
 
-  # Closed subterms with a rigid head (flex-headed ones only with `:paramod_flex`).
-  # With `:green_targets` only green subterms (lambda-superposition): no partial
-  # applications, nothing below a binder or inside the arguments of a variable head;
-  # ArgCong supplies the functional cases.
-  defp non_var_subterms(%__MODULE__{} = state, term_id) do
-    flex? = calculus_opt(state, :paramod_flex, false)
+  # Single-pass closed subterm collection + flex target counting + optional fingerprints.
+  # With `green?: true` collects only green subterms (lambda-superposition): no partial
+  # applications, nothing below a binder or inside the arguments of a variable head.
+  defp atom_subterms_and_flex(%Arena{} = arena, atom_id, false = _green?, paramod_flex?, fp?) do
+    check_loose? = Arena.has_loose_bvar?(arena, atom_id, 0)
 
-    collected =
-      if calculus_opt(state, :green_targets, false),
-        do: green_subterms(state.arena, term_id, MapSet.new()),
-        else: collect_subterms(state.arena, term_id, MapSet.new())
+    {subs, skipped, _seen} =
+      do_collect_subterms_and_flex(
+        arena,
+        atom_id,
+        check_loose?,
+        paramod_flex?,
+        fp?,
+        [],
+        0,
+        MapSet.new()
+      )
 
-    Enum.filter(collected, &(flex? or not Terms.flex?(state.arena, &1)))
+    {subs, skipped}
   end
 
-  defp green_subterms(%Arena{} = arena, term_id, acc) do
-    acc =
-      if Terms.fvar?(arena, term_id) or Terms.bvar?(arena, term_id) or
-           Arena.has_loose_bvar?(arena, term_id, 0),
-         do: acc,
-         else: MapSet.put(acc, term_id)
+  defp atom_subterms_and_flex(%Arena{} = arena, atom_id, true = _green?, paramod_flex?, fp?) do
+    check_loose? = Arena.has_loose_bvar?(arena, atom_id, 0)
+    {green, _seen} = do_green_subterms(arena, atom_id, check_loose?, [], MapSet.new())
 
-    case Terms.view(arena, term_id) do
-      {:rigid, _head, args} ->
-        Enum.reduce(args, acc, fn
-          {arg, 0}, acc -> green_subterms(arena, arg, acc)
-          _below_binder, acc -> acc
-        end)
+    subs =
+      Enum.reduce(green, [], fn term_id, acc ->
+        if paramod_flex? or not Terms.flex?(arena, term_id) do
+          fp = if fp?, do: FingerprintIndex.fingerprint(arena, term_id), else: nil
+          [{term_id, Arena.type_of(arena, term_id), fp} | acc]
+        else
+          acc
+        end
+      end)
 
-      _ ->
-        acc
+    skipped =
+      if paramod_flex? do
+        0
+      else
+        arena
+        |> collect_subterms(atom_id, MapSet.new())
+        |> Enum.count(&Terms.flex?(arena, &1))
+      end
+
+    {subs, skipped}
+  end
+
+  defp do_collect_subterms_and_flex(arena, term_id, check_loose?, paramod_flex?, fp?, subs, skipped, seen) do
+    if MapSet.member?(seen, term_id) do
+      {subs, skipped, seen}
+    else
+      seen = MapSet.put(seen, term_id)
+      {tag, _flags, ty, left, right} = Arena.get_node(arena, term_id)
+      loose? = check_loose? and Arena.has_loose_bvar?(arena, term_id, 0)
+
+      {subs, skipped} =
+        if tag not in [@tag_bvar, @tag_fvar] and not loose? do
+          if paramod_flex? do
+            fp = if fp?, do: FingerprintIndex.fingerprint(arena, term_id), else: nil
+            {[{term_id, ty, fp} | subs], skipped}
+          else
+            if Terms.flex?(arena, term_id) do
+              {subs, skipped + 1}
+            else
+              fp = if fp?, do: FingerprintIndex.fingerprint(arena, term_id), else: nil
+              {[{term_id, ty, fp} | subs], skipped}
+            end
+          end
+        else
+          {subs, skipped}
+        end
+
+      case tag do
+        @tag_not ->
+          do_collect_subterms_and_flex(arena, left, loose?, paramod_flex?, fp?, subs, skipped, seen)
+
+        t when t in [@tag_app, @tag_eq, @tag_or] ->
+          {subs, skipped, seen} =
+            do_collect_subterms_and_flex(arena, left, loose?, paramod_flex?, fp?, subs, skipped, seen)
+
+          do_collect_subterms_and_flex(arena, right, loose?, paramod_flex?, fp?, subs, skipped, seen)
+
+        @tag_lam ->
+          do_collect_subterms_and_flex(arena, right, true, paramod_flex?, fp?, subs, skipped, seen)
+
+        _ ->
+          {subs, skipped, seen}
+      end
     end
   end
 
-  # Flex-headed paramodulation targets left out without `:paramod_flex` (search cutoffs).
-  defp skipped_flex_targets(%__MODULE__{} = state, lits) do
-    if calculus_opt(state, :paramod_flex, false),
-      do: 0,
-      else:
-        Enum.sum(
-          for {_pol, a} <- lits,
-              do:
-                Enum.count(
-                  collect_subterms(state.arena, a, MapSet.new()),
-                  &Terms.flex?(state.arena, &1)
-                )
-        )
+  defp do_green_subterms(%Arena{} = arena, term_id, check_loose?, acc, seen) do
+    if MapSet.member?(seen, term_id) do
+      {acc, seen}
+    else
+      seen = MapSet.put(seen, term_id)
+      loose? = check_loose? and Arena.has_loose_bvar?(arena, term_id, 0)
+
+      acc =
+        if Terms.fvar?(arena, term_id) or Terms.bvar?(arena, term_id) or loose?,
+          do: acc,
+          else: [term_id | acc]
+
+      case Terms.view(arena, term_id) do
+        {:rigid, _head, args} ->
+          Enum.reduce(args, {acc, seen}, fn
+            {arg, 0}, {a, s} -> do_green_subterms(arena, arg, loose?, a, s)
+            _below_binder, pair -> pair
+          end)
+
+        _ ->
+          {acc, seen}
+      end
+    end
   end
 
   defp collect_subterms(%Arena{} = arena, term_id, acc) do
-    {tag, _flags, _ty, left, right} = Arena.get_node(arena, term_id)
+    check_loose? = Arena.has_loose_bvar?(arena, term_id, 0)
+    {acc, _seen} = do_collect_subterms(arena, term_id, check_loose?, acc, MapSet.new())
+    acc
+  end
 
-    acc =
-      if tag not in [@tag_bvar, @tag_fvar] and not Arena.has_loose_bvar?(arena, term_id, 0) do
-        MapSet.put(acc, term_id)
-      else
-        acc
+  defp do_collect_subterms(%Arena{} = arena, term_id, check_loose?, acc, seen) do
+    if MapSet.member?(seen, term_id) do
+      {acc, seen}
+    else
+      seen = MapSet.put(seen, term_id)
+      {tag, _flags, _ty, left, right} = Arena.get_node(arena, term_id)
+      loose? = check_loose? and Arena.has_loose_bvar?(arena, term_id, 0)
+
+      acc =
+        if tag not in [@tag_bvar, @tag_fvar] and not loose? do
+          MapSet.put(acc, term_id)
+        else
+          acc
+        end
+
+      case tag do
+        @tag_not ->
+          do_collect_subterms(arena, left, loose?, acc, seen)
+
+        t when t in [@tag_app, @tag_eq, @tag_or] ->
+          {acc, seen} = do_collect_subterms(arena, left, loose?, acc, seen)
+          do_collect_subterms(arena, right, loose?, acc, seen)
+
+        @tag_lam ->
+          do_collect_subterms(arena, right, true, acc, seen)
+
+        _ ->
+          {acc, seen}
       end
-
-    case tag do
-      @tag_not ->
-        collect_subterms(arena, left, acc)
-
-      t when t in [@tag_app, @tag_eq, @tag_or] ->
-        acc = collect_subterms(arena, left, acc)
-        collect_subterms(arena, right, acc)
-
-      @tag_lam ->
-        collect_subterms(arena, right, acc)
-
-      _ ->
-        acc
     end
   end
 
@@ -2648,8 +3996,8 @@ defmodule Astraea.Prover do
         state = %{state | arena: arena, next_fvar_id: next_fvar}
 
         substs =
-          if calculus_opt(state, :prim_subst_filter, true) and state.units != nil do
-            unit_items = HeadIndex.values(state.units)
+          if calculus_opt(state, :prim_subst_filter, true) and state.unit_count > 0 do
+            unit_items = DiscriminationTree.values(state.units)
             PrimSubst.filter_by_unit_examples(state.arena, substs, unit_items)
           else
             substs
@@ -2794,46 +4142,69 @@ defmodule Astraea.Prover do
   # Resolution up to extensionality (`Calculus.Disagreement`): `C | p(s)` and
   # `D | ~p(t)` yield `C | D | s != t`, via `:paramod` with the tautology
   # `~(s = t) | s = t` and `:resolve`.
-  defp try_constraint_resolution(%__MODULE__{} = state, given) do
-    if state.higher_order and calculus_opt(state, :constraint_resolution, true) do
-      # `Disagreement.pairs/4` needs two atoms with the same rigid head (or two
-      # equations of one type), so partners are filtered on literal heads before
-      # the costly renaming.
-      wanted =
-        for {pol, a} <- Ordering.eligible(state.arena, given.lits, ordering(state)),
-            (key = HeadIndex.head(state.arena, a)) != :flex,
-            into: MapSet.new(),
-            do: {opposite(pol), key}
+  defp try_constraint_resolution(%__MODULE__{higher_order: false} = state, _given),
+    do: {:cont, state, []}
 
-      partners =
-        Enum.filter(state.active, fn other ->
-          sos_partner?(state, given, other) and
-            Enum.any?(other.lits, fn {pol, a} ->
-              MapSet.member?(wanted, {pol, HeadIndex.head(state.arena, a)})
-            end)
+  defp try_constraint_resolution(%__MODULE__{constraint_resolution?: false} = state, _given),
+    do: {:cont, state, []}
+
+  defp try_constraint_resolution(%__MODULE__{} = state, given) do
+    given_eligible = item_eligible(state.arena, given, state.ord_opts)
+
+    given_el_heads =
+      for {pol, a} <- given_eligible,
+          (key = HeadIndex.head(state.arena, a)) != :flex,
+          do: {pol, a, key}
+
+    if given_el_heads == [] do
+      {:cont, state, []}
+    else
+      partner_ids =
+        Enum.reduce(given_el_heads, MapSet.new(), fn {pol, _a, key}, acc ->
+          case Map.get(state.active_by_head, {opposite(pol), key}) do
+            nil -> acc
+            ids -> MapSet.union(acc, ids)
+          end
         end)
 
-      each_inference(state, partners, fn st, partner ->
-        {st, partner} = ensure_disjoint_fvars(st, given, partner)
-        ord = ordering(st)
+      if MapSet.size(partner_ids) == 0 do
+        {:cont, state, []}
+      else
+        partners =
+          partner_ids
+          |> MapSet.to_list()
+          |> Enum.sort(:asc)
+          |> Enum.reduce([], fn id, acc ->
+            case Map.get(state.active_by_id, id) do
+              nil -> acc
+              c -> if sos_partner?(state, given, c), do: [c | acc], else: acc
+            end
+          end)
 
-        targets =
-          for {pol1, a1} <- Ordering.eligible(st.arena, given.lits, ord),
-              {pol2, a2} <- Ordering.eligible(st.arena, partner.lits, ord),
-              pol1 != pol2,
-              {pos_c, pos_atom, neg_c, neg_atom} =
-                if(pol1 == :pos, do: {given, a1, partner, a2}, else: {partner, a2, given, a1}),
-              {:ok, pairs} <- [
-                Disagreement.pairs(st.arena, pos_atom, neg_atom, @max_disagreements,
-                  flex: calculus_opt(st, :constraint_flex, false)
-                )
-              ],
-              do: {pos_c, pos_atom, neg_c, neg_atom, pairs}
+        flex_opt = [flex: state.constraint_flex?]
 
-        each_inference(st, targets, &resolve_with_constraints/2)
-      end)
-    else
-      {:cont, state, []}
+        each_inference(state, partners, fn st, partner ->
+          {st, partner_d} = ensure_disjoint_fvars(st, given, partner)
+          partner_eligible = item_eligible(st.arena, partner_d, st.ord_opts)
+
+          targets =
+            for {pol1, a1, h1} <- given_el_heads,
+                {pol2, a2} <- partner_eligible,
+                pol1 != pol2,
+                HeadIndex.head(st.arena, a2) == h1,
+                {pos_c, pos_atom, neg_c, neg_atom} =
+                  if(pol1 == :pos,
+                    do: {given, a1, partner_d, a2},
+                    else: {partner_d, a2, given, a1}
+                  ),
+                {:ok, pairs} <- [
+                  Disagreement.pairs(st.arena, pos_atom, neg_atom, @max_disagreements, flex_opt)
+                ],
+                do: {pos_c, pos_atom, neg_c, neg_atom, pairs}
+
+          each_inference(st, targets, &resolve_with_constraints/2)
+        end)
+      end
     end
   end
 
@@ -2845,13 +4216,18 @@ defmodule Astraea.Prover do
     guards = MapSet.union(pos_c.guards, neg_c.guards)
 
     {st, pos, neg} =
-      Enum.reduce(pairs, {st, {pos_c, pos_atom}, {neg_c, neg_atom}}, fn {s, t}, {st, pos, neg} ->
+      Enum.reduce(pairs, {st, {pos_c, pos_atom}, {neg_c, neg_atom}}, fn {s0, t0}, {st, pos, neg} ->
+        {s, t} =
+          if Terms.subterm?(st.arena, t0, s0) and not Terms.subterm?(st.arena, s0, t0),
+            do: {t0, s0},
+            else: {s0, t0}
+
         {arena, eq} = Arena.mk_eq(st.arena, s, t)
         {arena, eq_eq} = Arena.mk_eq(arena, eq, eq)
         refl_step = {:refl, st.next_step_id, eq}
-        {st, refl} = add_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
+        {st, refl} = add_aux_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
         taut_step = {:cnf, st.next_step_id, refl.id, {:pos, eq_eq}, {:bool_eq, :left}}
-        {st, taut} = add_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
+        {st, taut} = add_aux_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
 
         {st, pos} = rewrite_constraint_side(st, taut, eq, s, t, :pos, pos, depth, guards)
         {st, neg} = rewrite_constraint_side(st, taut, eq, s, t, :neg, neg, depth, guards)
@@ -2861,19 +4237,26 @@ defmodule Astraea.Prover do
     {cur, atom} = pos
     {neg_cur, neg_final} = neg
 
-    if atom == neg_final and MapSet.member?(cur.lits, {:pos, atom}) and
-         MapSet.member?(neg_cur.lits, {:neg, atom}) do
-      resolvent =
-        MapSet.union(
-          MapSet.delete(cur.lits, {:pos, atom}),
-          MapSet.delete(neg_cur.lits, {:neg, atom})
-        )
+    case find_resolvable_atom(st.arena, cur.lits, neg_cur.lits, atom) do
+      {:ok, arena, resolve_atom, pos_lit, neg_lit} when neg_lit == {:neg, neg_final} ->
+        st = %{st | arena: arena}
 
-      step = {:resolve, st.next_step_id, cur.id, neg_cur.id, {:pos, atom}}
-      {st, item} = add_step(st, step, resolvent, depth, guards)
-      {:cont, st, [item]}
-    else
-      {:cont, st, []}
+        resolvent =
+          MapSet.union(
+            MapSet.delete(cur.lits, pos_lit),
+            MapSet.delete(neg_cur.lits, neg_lit)
+          )
+
+        if MapSet.size(resolvent) > 0 and tautology_clause?(st.arena, resolvent) do
+          {:cont, st, []}
+        else
+          step = {:resolve, st.next_step_id, cur.id, neg_cur.id, {:pos, resolve_atom}}
+          {st, item} = add_step(st, step, resolvent, depth, guards)
+          {:cont, st, [item]}
+        end
+
+      _ ->
+        {:cont, st, []}
     end
   end
 
@@ -2892,7 +4275,7 @@ defmodule Astraea.Prover do
         |> MapSet.put({:neg, eq})
 
       step = {:paramod, st.next_step_id, taut.id, clause.id, eq, {pol, atom}, {pol, new_atom}}
-      {st, next} = add_step(st, step, lits, depth, guards)
+      {st, next} = add_aux_step(st, step, lits, depth, guards)
       {st, {next, new_atom}}
     end
   end
@@ -2923,16 +4306,16 @@ defmodule Astraea.Prover do
           {arena, eq} = Arena.mk_eq(st.arena, s, t)
           {arena, eq_eq} = Arena.mk_eq(arena, eq, eq)
           refl_step = {:refl, st.next_step_id, eq}
-          {st, refl} = add_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
+          {st, refl} = add_aux_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
           taut_step = {:cnf, st.next_step_id, refl.id, {:pos, eq_eq}, {:bool_eq, :left}}
-          {st, taut} = add_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
+          {st, taut} = add_aux_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
           rewrite_constraint_side(st, taut, eq, s, t, :neg, cur, depth, given.guards)
         end)
 
       {@tag_eq, _, _, l, r} = Arena.get_node(st.arena, atom)
 
       if l == r and MapSet.member?(cur.lits, {:neg, atom}) do
-        {st, refl} = add_step(st, {:refl, st.next_step_id, l}, MapSet.new([{:pos, atom}]), 0)
+        {st, refl} = add_aux_step(st, {:refl, st.next_step_id, l}, MapSet.new([{:pos, atom}]), 0)
         lits = MapSet.delete(cur.lits, {:neg, atom})
         step = {:resolve, st.next_step_id, refl.id, cur.id, {:pos, atom}}
         {st, item} = add_step(st, step, lits, depth, given.guards)
@@ -2979,7 +4362,7 @@ defmodule Astraea.Prover do
       {arena, phi_eq} = Arena.mk_eq(st.arena, phi, phi)
 
       {st, refl} =
-        add_step(
+        add_aux_step(
           %{st | arena: arena},
           {:refl, st.next_step_id, phi},
           MapSet.new([{:pos, phi_eq}]),
@@ -2989,7 +4372,7 @@ defmodule Astraea.Prover do
       taut = MapSet.new([{:neg, phi}, {:pos, phi}])
 
       {st, taut} =
-        add_step(st, {:cnf, st.next_step_id, refl.id, {:pos, phi_eq}, {:bool_eq, :left}}, taut, 0)
+        add_aux_step(st, {:cnf, st.next_step_id, refl.id, {:pos, phi_eq}, {:bool_eq, :left}}, taut, 0)
 
       Enum.reduce([{:pos, "$true"}, {:neg, "$false"}], {:cont, st, []}, fn {case_pol, truth},
                                                                            {:cont, st, acc} ->
@@ -2997,7 +4380,7 @@ defmodule Astraea.Prover do
         {arena, case_eq} = Arena.mk_eq(arena, phi, truth_const)
         lifted_lits = taut.lits |> MapSet.delete({case_pol, phi}) |> MapSet.put({:pos, case_eq})
         step = {:cnf, st.next_step_id, taut.id, {case_pol, phi}, :lift_bool}
-        {st, lifted} = add_step(%{st | arena: arena}, step, lifted_lits, 0)
+        {st, lifted} = add_aux_step(%{st | arena: arena}, step, lifted_lits, 0)
 
         {arena, replaced} = ProofChecker.replace_subterm(st.arena, atom, phi, truth_const)
         {arena, new_atom} = Arena.beta_eta_norm(arena, replaced)
@@ -3053,8 +4436,7 @@ defmodule Astraea.Prover do
         st = %{st | arena: arena, next_fvar_id: next_fvar + 1}
         step = {:cong, st.next_step_id, given.id, eq_id, x_var}
         {st, item} = add_step(st, step, new_lits, given.depth + 1, given.guards)
-        {st2, fresh_item} = freshen_clause_item(st, item)
-        {:cont, st2, [fresh_item]}
+        {:cont, st, [item]}
       end)
     else
       {:cont, state, []}
@@ -3096,8 +4478,7 @@ defmodule Astraea.Prover do
                     proved
 
                   {:cont, s2, eq_items} ->
-                    {s3, fresh_item} = freshen_clause_item(s2, fact_item)
-                    {:cont, s3, [fresh_item | eq_items]}
+                    {:cont, s2, [fact_item | eq_items]}
                 end
 
               nil ->
@@ -3114,19 +4495,32 @@ defmodule Astraea.Prover do
   end
 
   defp apply_subst_to_pair(%__MODULE__{} = state, clause_item, subst, term1, term2) do
-    relevant_subst =
-      Map.filter(subst, fn {fvar_id, _rep} ->
-        MapSet.member?(clause_item.fvar_ids, fvar_id)
-      end)
+    rel = relevant_subst(clause_item.fvar_ids, subst)
 
-    {arena, t1_inst} = Arena.subst_fvar(state.arena, term1, subst)
-    {arena, t2_inst} = Arena.subst_fvar(arena, term2, subst)
-    state = %{state | arena: arena}
-
-    if map_size(relevant_subst) == 0 do
-      {state, clause_item, {t1_inst, t2_inst}}
+    if map_size(rel) == 0 do
+      {state, clause_item, {term1, term2}}
     else
-      {state, sub_item} = emit_subst_step(state, clause_item, relevant_subst, clause_item.depth)
+      {arena, t1_inst} = Arena.subst_fvar(state.arena, term1, rel)
+
+      {arena, t2_inst} =
+        if term2 == term1, do: {arena, t1_inst}, else: Arena.subst_fvar(arena, term2, rel)
+
+      {arena, new_lits} =
+        Enum.reduce(clause_item.lits, {arena, MapSet.new()}, fn {pol, id}, {ar, acc} ->
+          cond do
+            id == term1 ->
+              {ar, MapSet.put(acc, {pol, t1_inst})}
+
+            id == term2 ->
+              {ar, MapSet.put(acc, {pol, t2_inst})}
+
+            true ->
+              {ar, id2} = Arena.subst_fvar(ar, id, rel)
+              {ar, MapSet.put(acc, {pol, id2})}
+          end
+        end)
+
+      {state, sub_item} = commit_aux_subst(%{state | arena: arena}, clause_item, rel, new_lits)
       {state, sub_item, {t1_inst, t2_inst}}
     end
   end
@@ -3137,9 +4531,10 @@ defmodule Astraea.Prover do
     pre? = level_on?(calculus_opt(state, :instantiate, false))
     max_depth = if spec?, do: calculus_opt(state, :instantiate_max_depth, 2), else: 0
 
-    if (spec? or pre?) and given.depth <= max_depth do
+    if (spec? or pre?) and given.depth <= max_depth and MapSet.size(given.fvar_ids) > 0 do
       choice_heads = Map.keys(state.choice_axioms)
-      {arena, candidates} = SpecialInstances.candidates(state.arena, given, choice_heads)
+      given_with_fvars = Map.put(given, :fvars, clause_fvars(state.arena, given.lits))
+      {arena, candidates} = SpecialInstances.candidates(state.arena, given_with_fvars, choice_heads)
       state = %{state | arena: arena}
 
       each_inference(state, candidates, fn st, {var_id, terms} ->
@@ -3163,17 +4558,21 @@ defmodule Astraea.Prover do
        do: {:cont, state, []}
 
   defp try_domain_instances(%__MODULE__{} = state, given) do
-    substs =
-      DomainConstraint.substitutions(
-        given.fvars,
-        state.domains,
-        calculus_opt(state, :dom_constr, 0)
-      )
+    if MapSet.size(given.fvar_ids) == 0 do
+      {:cont, state, []}
+    else
+      substs =
+        DomainConstraint.substitutions(
+          clause_fvars(state.arena, given.lits),
+          state.domains,
+          calculus_opt(state, :dom_constr, 0)
+        )
 
-    each_inference(state, substs, fn st, subst ->
-      {st, item} = emit_subst_step(st, given, subst, given.depth + 1)
-      {:cont, %{st | domain_instances: st.domain_instances + 1}, [item]}
-    end)
+      each_inference(state, substs, fn st, subst ->
+        {st, item} = emit_subst_step(st, given, subst, given.depth + 1)
+        {:cont, %{st | domain_instances: st.domain_instances + 1}, [item]}
+      end)
+    end
   end
 
   defp detect_domain_constraint(%__MODULE__{} = state, item) do
@@ -3228,10 +4627,10 @@ defmodule Astraea.Prover do
 
   defp try_inverse_instances(%__MODULE__{} = state, given) do
     substs =
-      if given.depth <= 2,
+      if given.depth <= 2 and MapSet.size(given.fvar_ids) > 0,
         do:
           for(
-            {var, ty} <- given.fvars,
+            {var, ty} <- clause_fvars(state.arena, given.lits),
             inv <- Map.get(state.inverses, ty, []),
             do: %{var => inv}
           ),
@@ -3263,20 +4662,20 @@ defmodule Astraea.Prover do
       state = %{state | arena: arena}
 
       {state, choice_item} =
-        add_step(state, {:choice, state.next_step_id, parts.pred, zi_id}, choice_clause, 1)
+        add_aux_step(state, {:choice, state.next_step_id, parts.pred, zi_id}, choice_clause, 1)
 
       {state, refl_item} =
-        add_step(state, {:refl, state.next_step_id, parts.fz}, MapSet.new([{:pos, refl_eq}]), 1)
+        add_aux_step(state, {:refl, state.next_step_id, parts.fz}, MapSet.new([{:pos, refl_eq}]), 1)
 
       {state, image_item} =
-        add_step(
+        add_aux_step(
           state,
           {:resolve, state.next_step_id, refl_item.id, choice_item.id, {:pos, refl_eq}},
           MapSet.new([{:pos, image_atom}]),
           1
         )
 
-      {state, inj_inst} = emit_subst_step(state, inj_item, parts.subst, 1)
+      {state, inj_inst} = emit_aux_subst_step(state, inj_item, parts.subst, 1)
 
       case find_resolvable_atom(state.arena, image_item.lits, inj_inst.lits, image_atom) do
         {:ok, arena, atom, pos_lit, neg_lit} ->
@@ -3326,8 +4725,11 @@ defmodule Astraea.Prover do
 
   # `f x (f y z) = f y (f x z)` from A and C, see `Calculus.AC`.
   defp left_commutativity(%__MODULE__{} = state, {a_item, a}, {c_item, c}) do
+    a_fvars = clause_fvars(state.arena, a_item.lits)
+    c_fvars = clause_fvars(state.arena, c_item.lits)
+
     ty =
-      Enum.find_value(a_item.fvars, fn {var, ty} -> if var == a.x, do: ty end)
+      Enum.find_value(a_fvars, fn {var, ty} -> if var == a.x, do: ty end)
 
     {arena, [x, y, z]} =
       Enum.reduce(0..2, {state.arena, []}, fn i, {ar, acc} ->
@@ -3337,7 +4739,7 @@ defmodule Astraea.Prover do
 
     state = %{state | arena: arena, next_fvar_id: state.next_fvar_id + 3}
 
-    if Enum.any?(c_item.fvars, fn {var, cty} -> var == c.a and cty != ty end) do
+    if Enum.any?(c_fvars, fn {var, cty} -> var == c.a and cty != ty end) do
       :error
     else
       # A[x, y, z] as `f x (f y z) = f (f x y) z`, A[y, x, z] as `f (f y x) z = f y (f x z)`.
@@ -3395,13 +4797,17 @@ defmodule Astraea.Prover do
   defp try_induction(%__MODULE__{induction_goals: []} = state, _given), do: {:cont, state, []}
 
   defp try_induction(%__MODULE__{} = state, given) do
-    if given.depth <= 2 do
-      each_inference(state, Induction.instances(state.arena, given, state.induction_goals), fn st,
-                                                                                               {var_id,
-                                                                                                goal} ->
-        {st, item} = emit_subst_step(st, given, %{var_id => goal}, given.depth + 1)
-        {:cont, %{st | induction_inferences: st.induction_inferences + 1}, [item]}
-      end)
+    if given.depth <= 2 and MapSet.size(given.fvar_ids) > 0 do
+      given_with_fvars = Map.put(given, :fvars, clause_fvars(state.arena, given.lits))
+
+      each_inference(
+        state,
+        Induction.instances(state.arena, given_with_fvars, state.induction_goals),
+        fn st, {var_id, goal} ->
+          {st, item} = emit_subst_step(st, given, %{var_id => goal}, given.depth + 1)
+          {:cont, %{st | induction_inferences: st.induction_inferences + 1}, [item]}
+        end
+      )
     else
       {:cont, state, []}
     end
@@ -3415,6 +4821,23 @@ defmodule Astraea.Prover do
   # the active set: the loop indexes a clause when it becomes active
   # (`fingerprint_activate/2`) and tombstones it when redundancy elimination removes
   # it (`fingerprint_remove/2`).
+  defp resolve_fingerprint_backend(:auto) do
+    cond do
+      FingerprintIndex.native_available?() -> :native
+      FingerprintIndex.nx_available?() -> :nx
+      true -> :elixir
+    end
+  end
+
+  defp resolve_fingerprint_backend(other), do: other
+
+  defp fp_query_opts(%__MODULE__{fingerprint_backend: :auto}, index) do
+    if index.size >= 1024, do: [backend: :nx], else: [backend: :elixir]
+  end
+
+  defp fp_query_opts(%__MODULE__{fingerprint_backend: backend}, _index),
+    do: [backend: backend]
+
   defp new_fingerprints(opts) do
     if Keyword.get(opts, :fingerprints, true) do
       %{
@@ -3456,21 +4879,50 @@ defmodule Astraea.Prover do
       elem(FingerprintIndex.insert(index, state.arena, term, payload), 0)
     end
 
-    sides = if MapSet.size(item.lits) <= 2, do: paramod_sides(state, item, item.lits), else: []
+    sides =
+      case item do
+        %{paramod_sides: s} -> s
+        _ -> if MapSet.size(item.lits) <= 2, do: paramod_sides(state, item, item.lits), else: []
+      end
+
+    subterms_index =
+      case item do
+        %{subterms_by_atom: sub_map} ->
+          {idx, _seen} =
+            Enum.reduce(sub_map, {fp.subterms, MapSet.new()}, fn {_atom, subs}, acc ->
+              Enum.reduce(subs, acc, fn {s, _ty, _fp}, {idx, seen} ->
+                if MapSet.member?(seen, s),
+                  do: {idx, seen},
+                  else: {insert.(idx, s, item.id), MapSet.put(seen, s)}
+              end)
+            end)
+
+          idx
+
+        _ ->
+          Enum.reduce(item.lits, fp.subterms, fn {_pol, a}, idx ->
+            {subs, _} =
+              atom_subterms_and_flex(
+                state.arena,
+                a,
+                state.green_targets?,
+                state.paramod_flex?,
+                false
+              )
+
+            Enum.reduce(subs, idx, fn {s, _ty, _fp}, i -> insert.(i, s, item.id) end)
+          end)
+      end
 
     %{
       fp
       | atoms:
           Enum.reduce(item.lits, fp.atoms, fn {pol, a}, idx -> insert.(idx, a, {item.id, pol}) end),
-        subterms:
-          for(
-            {_pol, a} <- item.lits,
-            s <- non_var_subterms(state, a),
-            reduce: fp.subterms,
-            do: (idx -> insert.(idx, s, item.id))
-          ),
+        subterms: subterms_index,
         sides:
-          Enum.reduce(sides, fp.sides, fn {_eq, from, _to}, idx -> insert.(idx, from, item.id) end),
+          Enum.reduce(sides, fp.sides, fn {_eq, from, _to, _ty, _fp}, idx ->
+            insert.(idx, from, item.id)
+          end),
         ids: MapSet.put(fp.ids, item.id)
     }
   end
@@ -3478,38 +4930,38 @@ defmodule Astraea.Prover do
   defp partner?(:all, _clause), do: true
   defp partner?(ids, clause), do: MapSet.member?(ids, clause.id)
 
-  defp query_ids(%__MODULE__{} = state, index, terms) do
-    fps = Enum.map(terms, &FingerprintIndex.fingerprint(state.arena, &1))
-    opts = [backend: calculus_opt(state, :fingerprint_backend, :auto)]
-    FingerprintIndex.query(index, fps, :unify, opts)
-  end
-
   # Active clauses with a literal of opposite polarity whose atom may unify with a
   # literal of `given` (top-level equations are also queried swapped).
   defp resolution_partners(%__MODULE__{fp_index: nil} = state, _given), do: {state, :all}
 
   defp resolution_partners(%__MODULE__{} = state, given) do
-    {queries, arena} =
-      Enum.flat_map_reduce(given.lits, state.arena, fn {pol, atom}, ar ->
-        case Arena.get_node(ar, atom) do
-          {@tag_eq, _, _, l, r} ->
-            {ar, swapped} = Arena.mk_eq(ar, r, l)
-            {[{pol, atom}, {pol, swapped}], ar}
+    {pols, fps} =
+      Enum.reduce(given.lits, {[], []}, fn {pol, atom}, {ps, fs} ->
+        case get_atom_fp(state.arena, given, atom) do
+          {:eq, {q0, q1, q2, q3, q4, q5, q6, q7} = fp, _l, _r} ->
+            swapped = {q0, q2, q1, q3, q6, q7, q4, q5}
+            {[pol, pol | ps], [swapped, fp | fs]}
 
-          _ ->
-            {[{pol, atom}], ar}
+          {:other, fp} ->
+            {[pol | ps], [fp | fs]}
         end
       end)
 
-    state = %{state | arena: arena}
-    rows = query_ids(state, state.fp_index.atoms, Enum.map(queries, &elem(&1, 1)))
+    rows =
+      FingerprintIndex.query(
+        state.fp_index.atoms,
+        fps,
+        :unify,
+        fp_query_opts(state, state.fp_index.atoms)
+      )
 
     partners =
-      for {{pol, _atom}, hits} <- Enum.zip(queries, rows),
-          {id, other_pol} <- hits,
-          other_pol != pol,
-          into: MapSet.new(),
-          do: id
+      Enum.zip_reduce(pols, rows, MapSet.new(), fn pol, hits, acc ->
+        Enum.reduce(hits, acc, fn
+          {id, other_pol}, a when other_pol != pol -> MapSet.put(a, id)
+          _, a -> a
+        end)
+      end)
 
     {state, partners}
   end
@@ -3519,20 +4971,67 @@ defmodule Astraea.Prover do
   defp paramod_partners(%__MODULE__{fp_index: nil} = state, _given), do: {state, :all, :all}
 
   defp paramod_partners(%__MODULE__{} = state, given) do
-    from_terms =
-      if MapSet.size(given.lits) <= 2,
-        do: for({_eq, from, _to} <- paramod_sides(state, given, given.lits), do: from),
-        else: []
+    from_fps =
+      for {_eq, _from, _to, _ty, fp} <- item_paramod_sides(state, given), do: fp
 
-    subterms = for {_pol, a} <- given.lits, s <- non_var_subterms(state, a), uniq: true, do: s
+    subterm_fps =
+      case given do
+        %{subterms_by_atom: sub_map} ->
+          sub_map
+          |> Map.values()
+          |> Enum.reduce({MapSet.new(), []}, fn subs, acc ->
+            Enum.reduce(subs, acc, fn {s, _ty, fp}, {seen, fps} ->
+              if MapSet.member?(seen, s),
+                do: {seen, fps},
+                else: {MapSet.put(seen, s), [fp | fps]}
+            end)
+          end)
+          |> elem(1)
+
+        _ ->
+          Enum.reduce(given.lits, {MapSet.new(), []}, fn {_pol, a}, acc ->
+            {subs, _} =
+              atom_subterms_and_flex(
+                state.arena,
+                a,
+                state.green_targets?,
+                state.paramod_flex?,
+                true
+              )
+
+            Enum.reduce(subs, acc, fn {s, _ty, fp}, {seen, fps} ->
+              if MapSet.member?(seen, s),
+                do: {seen, fps},
+                else: {MapSet.put(seen, s), [fp | fps]}
+            end)
+          end)
+          |> elem(1)
+      end
 
     into =
-      state |> query_ids(state.fp_index.subterms, from_terms) |> List.flatten() |> MapSet.new()
+      if from_fps == [] do
+        MapSet.new()
+      else
+        state.fp_index.subterms
+        |> FingerprintIndex.query(from_fps, :unify, fp_query_opts(state, state.fp_index.subterms))
+        |> Enum.reduce(MapSet.new(), fn hits, acc ->
+          Enum.reduce(hits, acc, &MapSet.put(&2, &1))
+        end)
+      end
 
-    from = state |> query_ids(state.fp_index.sides, subterms) |> List.flatten() |> MapSet.new()
+    from =
+      if subterm_fps == [] do
+        MapSet.new()
+      else
+        state.fp_index.sides
+        |> FingerprintIndex.query(subterm_fps, :unify, fp_query_opts(state, state.fp_index.sides))
+        |> Enum.reduce(MapSet.new(), fn hits, acc ->
+          Enum.reduce(hits, acc, &MapSet.put(&2, &1))
+        end)
+      end
 
-    if calculus_opt(state, :fluid_sup, false),
-      do: fluid_partners(state, given, from_terms, into, from),
+    if state.fluid_sup?,
+      do: fluid_partners(state, given, from_fps, into, from),
       else: {state, into, from}
   end
 
@@ -3558,19 +5057,17 @@ defmodule Astraea.Prover do
   end
 
   # `:flex_resolution` policy; skipped pairs are counted as search cutoffs.
+  defp flex_filter(%__MODULE__{flex_resolution: :all} = state, pairs, _atoms_of),
+    do: {state, pairs}
+
   defp flex_filter(%__MODULE__{} = state, pairs, atoms_of) do
     {kept, skipped} =
       Enum.split_with(pairs, fn pair ->
         {a1, a2} = atoms_of.(pair)
-        flex_policy?(state, a1, a2)
+        flex_ok?(state.arena, a1, a2) and flex_ok?(state.arena, a2, a1)
       end)
 
     {cutoff(state, length(skipped)), kept}
-  end
-
-  defp flex_policy?(%__MODULE__{} = state, a1, a2) do
-    calculus_opt(state, :flex_resolution, :ground) == :all or
-      (flex_ok?(state.arena, a1, a2) and flex_ok?(state.arena, a2, a1))
   end
 
   # `F @ args` may meet `other` if `other` is ground, contains one of the `args` (the
@@ -3594,44 +5091,114 @@ defmodule Astraea.Prover do
       length(Enum.uniq(args)) == length(args)
   end
 
-  # Pairwise fingerprint pre-filter for literal atoms (modulo equation symmetry).
-  defp atoms_compatible?(%__MODULE__{} = state, a1, a2) do
-    case {Arena.get_node(state.arena, a1), Arena.get_node(state.arena, a2)} do
-      {{@tag_eq, _, _, l1, r1}, {@tag_eq, _, _, l2, r2}} ->
-        (terms_compatible?(state, l1, l2) and terms_compatible?(state, r1, r2)) or
-          (terms_compatible?(state, l1, r2) and terms_compatible?(state, r1, l2))
+  # Pairwise fingerprint pre-filter for literal atoms (modulo equation symmetry),
+  # returning which equation orientation(s) are compatible (`:none | :single | :direct | :swapped | :both`).
+  defp atoms_compat_orient(%__MODULE__{fingerprints?: false}, _c1, _a1, _c2, _a2), do: :both
 
-      _ ->
-        terms_compatible?(state, a1, a2)
+  defp atoms_compat_orient(%__MODULE__{} = state, c1, a1, c2, a2) do
+    fp1 = get_atom_fp(state.arena, c1, a1)
+    fp2 = get_atom_fp(state.arena, c2, a2)
+
+    case {fp1, fp2} do
+      {{:eq, _fp_a1, l1, r1}, {:eq, _fp_a2, l2, r2}} ->
+        direct? =
+          FingerprintIndex.compatible?(:unify, l1, l2) and
+            FingerprintIndex.compatible?(:unify, r1, r2)
+
+        swapped? =
+          FingerprintIndex.compatible?(:unify, l1, r2) and
+            FingerprintIndex.compatible?(:unify, r1, l2)
+
+        case {direct?, swapped?} do
+          {true, true} -> :both
+          {true, false} -> :direct
+          {false, true} -> :swapped
+          {false, false} -> :none
+        end
+
+      {e1, e2} ->
+        if FingerprintIndex.compatible?(:unify, elem(e1, 1), elem(e2, 1)),
+          do: :single,
+          else: :none
     end
   end
 
-  defp terms_compatible?(%__MODULE__{} = state, s, t) do
-    not calculus_opt(state, :fingerprints, true) or
-      FingerprintIndex.compatible?(
-        :unify,
-        FingerprintIndex.fingerprint(state.arena, s),
-        FingerprintIndex.fingerprint(state.arena, t)
-      )
+  defp get_atom_fp(arena, %{atom_fps: fps}, atom_id) do
+    case fps do
+      %{^atom_id => entry} -> entry
+      _ -> compute_atom_fp(arena, atom_id)
+    end
+  end
+
+  defp get_atom_fp(arena, _item, atom_id), do: compute_atom_fp(arena, atom_id)
+
+  defp compute_atom_fp(arena, atom_id) do
+    fp = FingerprintIndex.fingerprint(arena, atom_id)
+
+    case Arena.get_node(arena, atom_id) do
+      {@tag_eq, _, _, l, r} ->
+        {:eq, fp, FingerprintIndex.fingerprint(arena, l), FingerprintIndex.fingerprint(arena, r)}
+
+      _ ->
+        {:other, fp}
+    end
   end
 
   # ---------------------------------------------------------------------------
   # Substitution, Variable Standardization, & Proof DAG Extraction
   # ---------------------------------------------------------------------------
 
-  defp apply_subst_if_needed(%__MODULE__{} = state, clause_item, subst, tracked_term_id) do
-    relevant_subst =
-      Map.filter(subst, fn {fvar_id, _rep} ->
-        MapSet.member?(clause_item.fvar_ids, fvar_id)
-      end)
+  defp relevant_subst(_fvar_ids, subst) when map_size(subst) == 0, do: %{}
 
-    {arena, tracked_inst} = Arena.subst_fvar(state.arena, tracked_term_id, subst)
-    state = %{state | arena: arena}
-
-    if map_size(relevant_subst) == 0 do
-      {state, clause_item, tracked_inst}
+  defp relevant_subst(fvar_ids, subst) do
+    if MapSet.size(fvar_ids) == 0 do
+      %{}
     else
-      {state, sub_item} = emit_subst_step(state, clause_item, relevant_subst, clause_item.depth)
+      Map.filter(subst, fn {fvar_id, _rep} ->
+        MapSet.member?(fvar_ids, fvar_id)
+      end)
+    end
+  end
+
+  defp subst_clause_lits(arena, lits, rel_subst, tracked_id, tracked_inst) do
+    if MapSet.size(lits) == 1 do
+      {{pol, id}, _, _} = :maps.next(:maps.iterator(lits.map))
+
+      if id == tracked_id do
+        {arena, MapSet.new([{pol, tracked_inst}])}
+      else
+        {arena, id2} = Arena.subst_fvar(arena, id, rel_subst)
+        {arena, MapSet.new([{pol, id2}])}
+      end
+    else
+      Enum.reduce(lits, {arena, MapSet.new()}, fn {pol, id}, {ar, acc} ->
+        if id == tracked_id do
+          {ar, MapSet.put(acc, {pol, tracked_inst})}
+        else
+          {ar, id2} = Arena.subst_fvar(ar, id, rel_subst)
+          {ar, MapSet.put(acc, {pol, id2})}
+        end
+      end)
+    end
+  end
+
+  defp commit_aux_subst(state, clause_item, rel_subst, _new_lits) when map_size(rel_subst) == 0,
+    do: {state, clause_item}
+
+  defp commit_aux_subst(state, clause_item, rel_subst, new_lits) do
+    step = {:subst, state.next_step_id, clause_item.id, rel_subst}
+    add_aux_step(state, step, new_lits, clause_item.depth, clause_item.guards)
+  end
+
+  defp apply_subst_if_needed(%__MODULE__{} = state, clause_item, subst, tracked_term_id) do
+    rel = relevant_subst(clause_item.fvar_ids, subst)
+
+    if map_size(rel) == 0 do
+      {state, clause_item, tracked_term_id}
+    else
+      {arena, tracked_inst} = Arena.subst_fvar(state.arena, tracked_term_id, rel)
+      {arena, new_lits} = subst_clause_lits(arena, clause_item.lits, rel, tracked_term_id, tracked_inst)
+      {state, sub_item} = commit_aux_subst(%{state | arena: arena}, clause_item, rel, new_lits)
       {state, sub_item, tracked_inst}
     end
   end
@@ -3648,6 +5215,18 @@ defmodule Astraea.Prover do
     add_step(state, step, new_lits, depth, parent_item.guards)
   end
 
+  defp emit_aux_subst_step(%__MODULE__{} = state, parent_item, subst_map, depth) do
+    {arena, new_lits} =
+      Enum.reduce(parent_item.lits, {state.arena, MapSet.new()}, fn {pol, id}, {ar, acc} ->
+        {ar, id2} = Arena.subst_fvar(ar, id, subst_map)
+        {ar, MapSet.put(acc, {pol, id2})}
+      end)
+
+    state = %{state | arena: arena}
+    step = {:subst, state.next_step_id, parent_item.id, subst_map}
+    add_aux_step(state, step, new_lits, depth, parent_item.guards)
+  end
+
   defp ensure_disjoint_fvars(%__MODULE__{} = state, c1, c2) do
     if MapSet.disjoint?(c1.fvar_ids, c2.fvar_ids) do
       {state, c2}
@@ -3657,12 +5236,14 @@ defmodule Astraea.Prover do
   end
 
   defp freshen_clause_item(%__MODULE__{} = state, clause_item) do
-    if MapSet.size(clause_item.fvars) == 0 do
+    if MapSet.size(clause_item.fvar_ids) == 0 do
       {state, clause_item}
     else
+      fvars = clause_fvars(state.arena, clause_item.lits)
+
       {arena, next_fv, subst} =
-        Enum.reduce(clause_item.fvars, {state.arena, state.next_fvar_id, %{}}, fn {old_id, ty_id},
-                                                                                  {ar, nf, sub} ->
+        Enum.reduce(fvars, {state.arena, state.next_fvar_id, %{}}, fn {old_id, ty_id},
+                                                                     {ar, nf, sub} ->
           {ar, new_fv} = Arena.mk_fvar(ar, nf, ty_id)
           {ar, nf + 1, Map.put(sub, old_id, new_fv)}
         end)
@@ -3672,9 +5253,35 @@ defmodule Astraea.Prover do
     end
   end
 
+  defp clause_fvars(%Arena{} = arena, lits) do
+    Enum.reduce(lits, MapSet.new(), fn {_pol, atom_id}, acc ->
+      MapSet.union(acc, Arena.free_vars(arena, atom_id))
+    end)
+  end
+
   defp add_step(%__MODULE__{} = state, step, lits, depth, guards \\ MapSet.new()) do
     id = state.next_step_id
     item = clause_item(state, id, lits, depth, guards)
+
+    state = %{
+      state
+      | steps: Map.put(state.steps, id, step),
+        next_step_id: id + 1
+    }
+
+    {state, item} = inherit_goal(state, step, item)
+    {state, item} = inherit_level(state, step, item)
+    {state, item} = inherit_guess(state, step, item)
+    {inherit_sos(state, step, id), item}
+  end
+
+  # Lightweight step registration for intermediate proof steps (`:subst`, `:refl`,
+  # `:lift_bool`, intermediate `:paramod`) that never enter passive or active.
+  # Skips `sfv`, `score`, `weight`, `lits_by_weight`, and `fvar_ids` computation
+  # while still recording the step and propagating goal/level/guess/sos metadata.
+  defp add_aux_step(%__MODULE__{} = state, step, lits, depth, guards \\ MapSet.new()) do
+    id = state.next_step_id
+    item = %{id: id, lits: lits, depth: depth, guards: guards}
 
     state = %{
       state
@@ -3752,25 +5359,52 @@ defmodule Astraea.Prover do
   defp sos_partner?(%__MODULE__{} = state, given, other),
     do: MapSet.member?(state.sos_ids, given.id) or MapSet.member?(state.sos_ids, other.id)
 
-  defp clause_item(%__MODULE__{} = state, id, lits, depth, guards \\ MapSet.new()) do
-    fvars =
-      Enum.reduce(lits, MapSet.new(), fn {_pol, atom_id}, acc ->
-        MapSet.union(acc, Arena.free_vars(state.arena, atom_id))
-      end)
+  defp clause_item(%__MODULE__{} = state, id, %MapSet{map: lits_map} = lits, depth, guards \\ MapSet.new()) do
+    arena = state.arena
+    num_lits = map_size(lits_map)
+    need_skolem? = state.scoring_mode not in [:weight_first, :breadth_first]
 
-    fvar_ids = MapSet.new(fvars, &elem(&1, 0))
+    {lits_by_weight, weight, fvar_ids, has_skolem?} =
+      case num_lits do
+        0 ->
+          {[], 0, MapSet.new(), false}
 
-    lit_weights =
-      Enum.map(lits, fn {_pol, atom_id} = lit ->
-        {lit, elem(Arena.term_weight_and_vars(state.arena, atom_id), 0)}
-      end)
+        1 ->
+          {{_pol, atom_id} = lit, _, _} = :maps.next(:maps.iterator(lits_map))
+          {w, vars} = Arena.term_weight_and_vars(arena, atom_id)
+          fv = put_map_keys_into_set(MapSet.new(), vars)
+          sk? = need_skolem? and Arena.has_skolem?(arena, atom_id)
+          {[lit], w, fv, sk?}
 
-    weight = lit_weights |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+        2 ->
+          iter = :maps.iterator(lits_map)
+          {{_pol1, a1} = l1, _, iter} = :maps.next(iter)
+          {{_pol2, a2} = l2, _, _} = :maps.next(iter)
+          {w1, vars1} = Arena.term_weight_and_vars(arena, a1)
+          {w2, vars2} = Arena.term_weight_and_vars(arena, a2)
+          fv = MapSet.new() |> put_map_keys_into_set(vars1) |> put_map_keys_into_set(vars2)
+          sk? = need_skolem? and (Arena.has_skolem?(arena, a1) or Arena.has_skolem?(arena, a2))
+          lbw = if w1 >= w2, do: [l1, l2], else: [l2, l1]
+          {lbw, w1 + w2, fv, sk?}
 
-    fv = clause_feature_vector(state.arena, lits)
-    num_lits = MapSet.size(lits)
-    num_fvars = MapSet.size(fvars)
-    goal_bonus = if Enum.at(fv, 11) > 0, do: -6, else: 0
+        _ ->
+          {neg_w_lits, w, fv, sk?} =
+            clause_item_iter(
+              :maps.next(:maps.iterator(lits_map)),
+              arena,
+              need_skolem?,
+              [],
+              0,
+              MapSet.new(),
+              false
+            )
+
+          lbw = :lists.keysort(1, neg_w_lits) |> strip_lit_weights([])
+          {lbw, w, fv, sk?}
+      end
+
+    num_fvars = MapSet.size(fvar_ids)
+    goal_bonus = if has_skolem?, do: -6, else: 0
 
     score =
       case state.scoring_mode do
@@ -3792,16 +5426,36 @@ defmodule Astraea.Prover do
       id: id,
       lits: lits,
       guards: guards,
-      fvars: fvars,
       fvar_ids: fvar_ids,
       weight: weight,
       depth: depth,
-      fv: fv,
       score: score,
-      lits_by_weight: lit_weights |> Enum.sort_by(&(-elem(&1, 1))) |> Enum.map(&elem(&1, 0))
+      lits_by_weight: lits_by_weight
     }
-    |> Map.put(:sfv, Subsumption.clause_fv(state.arena, lits))
   end
+
+  defp clause_item_iter(:none, _arena, _need_sk?, lw, w_acc, fv_acc, sk?),
+    do: {lw, w_acc, fv_acc, sk?}
+
+  defp clause_item_iter({{_pol, atom_id} = lit, _, iter}, arena, need_sk?, lw, w_acc, fv_acc, sk?) do
+    {w, vars} = Arena.term_weight_and_vars(arena, atom_id)
+    fv_acc = put_map_keys_into_set(fv_acc, vars)
+    sk? = sk? or (need_sk? and Arena.has_skolem?(arena, atom_id))
+    clause_item_iter(:maps.next(iter), arena, need_sk?, [{-w, lit} | lw], w_acc + w, fv_acc, sk?)
+  end
+
+  defp strip_lit_weights([], acc), do: :lists.reverse(acc)
+  defp strip_lit_weights([{_nw, lit} | rest], acc), do: strip_lit_weights(rest, [lit | acc])
+
+  defp put_map_keys_into_set(set, vars) when map_size(vars) == 0, do: set
+
+  defp put_map_keys_into_set(set, vars),
+    do: do_put_map_keys(:maps.next(:maps.iterator(vars)), set)
+
+  defp do_put_map_keys(:none, set), do: set
+
+  defp do_put_map_keys({k, _v, iter}, set),
+    do: do_put_map_keys(:maps.next(iter), MapSet.put(set, k))
 
   # Features of `Astraea.Engine.ClauseModel`, computed only for clauses that enter
   # the passive set (most derived clauses are simplified away or discarded first).
@@ -3819,10 +5473,10 @@ defmodule Astraea.Prover do
       num_lits: MapSet.size(item.lits),
       weight: item.weight,
       depth: item.depth,
-      num_fvars: MapSet.size(item.fvars),
+      num_fvars: MapSet.size(item.fvar_ids),
       max_lit_weight: max_lit_weight,
       iteration: state.iterations,
-      fv: item.fv,
+      fv: clause_feature_vector(state.arena, item.lits),
       guess: Map.get(item, :guess, 0)
     }
 
@@ -3856,70 +5510,161 @@ defmodule Astraea.Prover do
   defp opposite(:pos), do: :neg
   defp opposite(:neg), do: :pos
 
-  defp tautology_clause?(%Arena{} = arena, lits) do
-    Enum.any?(lits, fn
-      {:pos, id} ->
-        MapSet.member?(lits, {:neg, id}) or
-          match?({@tag_eq, _, _, s, s}, Arena.get_node(arena, id)) or
-          Terms.const_named?(arena, id, "$true")
+  defp tautology_clause?(%Arena{} = arena, %MapSet{map: map}) do
+    tautology_iter?(:maps.next(:maps.iterator(map)), arena, map)
+  end
 
-      {:neg, id} ->
-        Terms.const_named?(arena, id, "$false")
-    end)
+  defp tautology_iter?(:none, _arena, _map), do: false
+
+  defp tautology_iter?({{:pos, id}, _, iter}, arena, map) do
+    if is_map_key(map, {:neg, id}) or
+         match?({@tag_eq, _, _, s, s}, Arena.get_node(arena, id)) or
+         Terms.const_named?(arena, id, "$true") do
+      true
+    else
+      tautology_iter?(:maps.next(iter), arena, map)
+    end
+  end
+
+  defp tautology_iter?({{:neg, id}, _, iter}, arena, map) do
+    if Terms.const_named?(arena, id, "$false") do
+      true
+    else
+      tautology_iter?(:maps.next(iter), arena, map)
+    end
   end
 
   # Variant signature: literals sorted by their variable-blind shape, then encoded
   # with variables numbered by first occurrence. Equal signatures imply variants
   # (the converse may fail when literals tie on shape, which only misses duplicates).
-  defp canonical_clause_sig(%Arena{} = arena, lits) do
-    lits
-    |> Enum.sort_by(fn {pol, id} -> {pol, sig_bytes(arena, id, nil) |> elem(0)} end)
-    |> Enum.map_reduce(%{}, fn {pol, id}, vars ->
-      {bytes, vars} = sig_bytes(arena, id, vars)
-      {{pol, bytes}, vars}
-    end)
-    |> elem(0)
-  end
+  # Ground subterms (`@flag_has_fvar == 0`) have unique hash-consed IDs in `arena`,
+  # so they short-circuit in O(1) without descending or running a second pass.
+  defp canonical_clause_sig(%Arena{} = arena, %MapSet{map: lits_map}) do
+    case map_size(lits_map) do
+      0 ->
+        []
 
-  # With `vars == nil` all variables look alike; with a map they are numbered.
-  defp sig_bytes(%Arena{} = arena, term_id, vars) do
-    {tag, _flags, ty_id, left, right} = Arena.get_node(arena, term_id)
+      1 ->
+        {{pol, id}, _, _} = :maps.next(:maps.iterator(lits_map))
+        {_tag, flags, _, _, _} = Arena.get_node(arena, id)
 
-    case tag do
-      @tag_fvar when vars == nil ->
-        {<<@tag_fvar, ty_id::16>>, vars}
-
-      @tag_fvar ->
-        n = Map.get(vars, left, map_size(vars))
-        {<<@tag_fvar, ty_id::16, n::32>>, Map.put_new(vars, left, n)}
-
-      @tag_const ->
-        {<<@tag_const, ty_id::16, left::32>>, vars}
-
-      @tag_bvar ->
-        {<<@tag_bvar, ty_id::16, left::16>>, vars}
-
-      @tag_skolem ->
-        {<<@tag_skolem, ty_id::16, left::32>>, vars}
-
-      @tag_comb ->
-        {<<@tag_comb, ty_id::16, left::16>>, vars}
-
-      @tag_not ->
-        {inner, vars} = sig_bytes(arena, left, vars)
-        {<<@tag_not, inner::binary>>, vars}
-
-      t when t in [@tag_lam, @tag_forall] ->
-        {body, vars} = sig_bytes(arena, right, vars)
-        {<<t, left::16, body::binary>>, vars}
-
-      t when t in [@tag_app, @tag_eq, @tag_or] ->
-        {l, vars} = sig_bytes(arena, left, vars)
-        {r, vars} = sig_bytes(arena, right, vars)
-        {<<t, l::binary, r::binary>>, vars}
+        if Bitwise.band(flags, @flag_has_fvar) == 0 do
+          [{pol, <<0, id::32>>}]
+        else
+          {io, _vars} = sig_iodata(arena, id, %{})
+          [{pol, IO.iodata_to_binary(io)}]
+        end
 
       _ ->
-        {<<tag, left::32>>, vars}
+        canonical_multi_sig(:maps.next(:maps.iterator(lits_map)), arena, [], true)
+    end
+  end
+
+  defp canonical_multi_sig(:none, _arena, acc, true = _all_ground?), do: :lists.sort(acc)
+
+  defp canonical_multi_sig(:none, arena, acc, false = _all_ground?) do
+    :lists.keysort(1, acc)
+    |> finalize_multi_sig(arena, %{}, [])
+  end
+
+  defp canonical_multi_sig({{pol, id}, _, iter}, arena, acc, true = _all_ground?) do
+    {_tag, flags, _, _, _} = Arena.get_node(arena, id)
+
+    if Bitwise.band(flags, @flag_has_fvar) == 0 do
+      canonical_multi_sig(:maps.next(iter), arena, [{pol, <<0, id::32>>} | acc], true)
+    else
+      tagged_prev = Enum.map(acc, &{&1, :ground})
+      blind = IO.iodata_to_binary(sig_iodata_blind(arena, id))
+      entry = {{pol, blind}, {:fvar, pol, id}}
+      canonical_multi_sig(:maps.next(iter), arena, [entry | tagged_prev], false)
+    end
+  end
+
+  defp canonical_multi_sig({{pol, id}, _, iter}, arena, acc, false = _all_ground?) do
+    {_tag, flags, _, _, _} = Arena.get_node(arena, id)
+
+    entry =
+      if Bitwise.band(flags, @flag_has_fvar) == 0 do
+        {{pol, <<0, id::32>>}, :ground}
+      else
+        blind = IO.iodata_to_binary(sig_iodata_blind(arena, id))
+        {{pol, blind}, {:fvar, pol, id}}
+      end
+
+    canonical_multi_sig(:maps.next(iter), arena, [entry | acc], false)
+  end
+
+  defp finalize_multi_sig([], _arena, _vars, acc), do: :lists.reverse(acc)
+
+  defp finalize_multi_sig([{final_lit, :ground} | rest], arena, vars, acc) do
+    finalize_multi_sig(rest, arena, vars, [final_lit | acc])
+  end
+
+  defp finalize_multi_sig([{_key, {:fvar, pol, id}} | rest], arena, vars, acc) do
+    {io, vars} = sig_iodata(arena, id, vars)
+    finalize_multi_sig(rest, arena, vars, [{pol, IO.iodata_to_binary(io)} | acc])
+  end
+
+  # Variable-blind shape for sorting literals before numbering variables.
+  defp sig_iodata_blind(%Arena{} = arena, term_id) do
+    {tag, flags, ty_id, left, right} = Arena.get_node(arena, term_id)
+
+    if Bitwise.band(flags, @flag_has_fvar) == 0 do
+      <<0, term_id::32>>
+    else
+      case tag do
+        @tag_fvar ->
+          <<@tag_fvar, ty_id::16>>
+
+        @tag_not ->
+          [<<@tag_not>>, sig_iodata_blind(arena, left)]
+
+        t when t in [@tag_lam, @tag_forall] ->
+          [<<t, left::16>>, sig_iodata_blind(arena, right)]
+
+        t when t in [@tag_app, @tag_eq, @tag_or] ->
+          [<<t>>, sig_iodata_blind(arena, left), sig_iodata_blind(arena, right)]
+
+        _ ->
+          <<tag, left::32>>
+      end
+    end
+  end
+
+  # Encodes a term with free variables numbered by first occurrence.
+  defp sig_iodata(%Arena{} = arena, term_id, vars) do
+    {tag, flags, ty_id, left, right} = Arena.get_node(arena, term_id)
+
+    if Bitwise.band(flags, @flag_has_fvar) == 0 do
+      {<<0, term_id::32>>, vars}
+    else
+      case tag do
+        @tag_fvar ->
+          case vars do
+            %{^left => n} ->
+              {<<@tag_fvar, ty_id::16, n::32>>, vars}
+
+            _ ->
+              n = map_size(vars)
+              {<<@tag_fvar, ty_id::16, n::32>>, Map.put(vars, left, n)}
+          end
+
+        @tag_not ->
+          {inner, vars} = sig_iodata(arena, left, vars)
+          {[<<@tag_not>>, inner], vars}
+
+        t when t in [@tag_lam, @tag_forall] ->
+          {body, vars} = sig_iodata(arena, right, vars)
+          {[<<t, left::16>>, body], vars}
+
+        t when t in [@tag_app, @tag_eq, @tag_or] ->
+          {l, vars} = sig_iodata(arena, left, vars)
+          {r, vars} = sig_iodata(arena, right, vars)
+          {[<<t>>, l, r], vars}
+
+        _ ->
+          {<<tag, left::32>>, vars}
+      end
     end
   end
 
@@ -4035,6 +5780,8 @@ defmodule Astraea.Prover do
       guessed_clauses: if(state.guesses, do: map_size(state.guesses), else: 0),
       forward_subsumed: state.forward_subsumed,
       backward_subsumed: state.backward_subsumed,
+      csr_reductions: state.csr_reductions,
+      delayed_inferences: state.delayed_inferences,
       rewrites: state.rewrites,
       backward_rewritten: state.backward_rewritten,
       fluid_inferences: state.fluid_inferences,
@@ -4137,21 +5884,19 @@ defmodule Astraea.Prover do
 
   # Imported lemmas enter the passive set once the kernel has replayed their
   # derivation; the steps stay in the step map for proof reconstruction.
+  defp exchange_lemmas(%__MODULE__{lemma_bus?: false} = state), do: state
+
   defp exchange_lemmas(%__MODULE__{} = state) do
-    if calculus_opt(state, :lemma_bus, false) do
-      {peers, payloads} = LemmaBus.drain()
-      state = if peers, do: %{state | lemma_peers: peers}, else: state
+    {peers, payloads} = LemmaBus.drain()
+    state = if peers, do: %{state | lemma_peers: peers}, else: state
 
-      Enum.reduce(payloads, state, fn payload, st ->
-        key = Map.get(payload, :key)
+    Enum.reduce(payloads, state, fn payload, st ->
+      key = Map.get(payload, :key)
 
-        if st.lemmas_received >= @max_lemmas_received or MapSet.member?(st.lemma_keys, key),
-          do: st,
-          else: import_lemma(%{st | lemma_keys: MapSet.put(st.lemma_keys, key)}, payload)
-      end)
-    else
-      state
-    end
+      if st.lemmas_received >= @max_lemmas_received or MapSet.member?(st.lemma_keys, key),
+        do: st,
+        else: import_lemma(%{st | lemma_keys: MapSet.put(st.lemma_keys, key)}, payload)
+    end)
   end
 
   defp import_lemma(%__MODULE__{} = state, payload) do
@@ -4308,7 +6053,7 @@ defmodule Astraea.Prover do
 
     input = if state.coop_formulas != [], do: state.coop_formulas, else: state.coop_input
 
-    (input ++ HeadIndex.values(state.units) ++ state.active ++ best_passive)
+    (input ++ DiscriminationTree.values(state.units) ++ state.active ++ best_passive)
     |> Enum.uniq_by(& &1.id)
     |> Enum.filter(&(MapSet.size(&1.guards) == 0))
   end

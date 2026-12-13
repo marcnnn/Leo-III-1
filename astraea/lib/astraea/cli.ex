@@ -72,7 +72,9 @@ defmodule Astraea.CLI do
     "noOrdCheck3" => {:no_ord_check, {:ord_check, 3}},
     "green-targets" => {:green_targets, :switch},
     "no-constraint-resolution" => {:constraint_resolution, :negated_switch},
-    "constraint-flex" => {:constraint_flex, :switch}
+    "constraint-flex" => {:constraint_flex, :switch},
+    "no-csr" => {:csr, :negated_switch},
+    "no-delayed-unification" => {:delayed_unification, :negated_switch}
   }
 
   @switches ~w(p s h sos funcspec nochoice noaxiomselection consistency-only atp-race
@@ -80,7 +82,8 @@ defmodule Astraea.CLI do
                relevancefiltering processOnly cnf xLocal toTHF syntaxcheck typecheck seq
                scheduled compressProof print-signature print-clauses overlord guided encode-threaded
                standard-sine noOrdCheck1 noOrdCheck2 noOrdCheck3 no-default-types DEBUG
-               atpdebug green-targets no-constraint-resolution constraint-flex)
+               atpdebug green-targets no-constraint-resolution constraint-flex no-csr
+               no-delayed-unification)
 
   # Leo-III modes that print something other than a proof attempt (`leo.modules.Modes`).
   @modes ~w(processOnly toTHF syntaxcheck typecheck)
