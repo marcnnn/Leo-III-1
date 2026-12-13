@@ -2029,6 +2029,61 @@ defmodule Astraea.Arena do
     end
   end
 
+  @doc """
+  Configures conjecture-relative symbol weights on a native arena: constants whose
+  symbol id is in `conj_syms` have weight 1, all other constants have weight
+  `non_conj_weight` (default 4). No-op on a pure-Elixir arena.
+  """
+  @spec set_conj_syms(t(), [non_neg_integer()], pos_integer()) :: :ok
+  def set_conj_syms(arena, syms, non_conj_weight \\ 4)
+
+  def set_conj_syms(%__MODULE__{native: ref}, syms, non_conj_weight) when not is_nil(ref) do
+    Native.nif_arena_set_conj_syms(ref, syms, non_conj_weight)
+  end
+
+  def set_conj_syms(%__MODULE__{}, _syms, _non_conj_weight), do: :ok
+
+  @doc """
+  Sum of conjecture-relative term weights over `atom_ids`. Uses the O(1)-memoized
+  native path when available, falling back to an Elixir walk otherwise.
+  """
+  @spec clause_conj_weight(t(), [term_id()], MapSet.t(), pos_integer()) :: non_neg_integer()
+  def clause_conj_weight(%__MODULE__{native: ref}, atom_ids, _conj_syms, _non_conj_w)
+      when not is_nil(ref) do
+    Native.nif_arena_clause_conj_weight(ref, atom_ids)
+  end
+
+  def clause_conj_weight(%__MODULE__{} = arena, atom_ids, conj_syms, non_conj_w) do
+    Enum.reduce(atom_ids, 0, fn aid, acc ->
+      acc + elixir_conj_weight(arena, aid, conj_syms, non_conj_w)
+    end)
+  end
+
+  defp elixir_conj_weight(arena, term_id, conj_syms, non_conj_w) do
+    {tag, _flags, _ty, left, right} = get_node(arena, term_id)
+
+    case tag do
+      @tag_const ->
+        if MapSet.member?(conj_syms, left), do: 1, else: non_conj_w
+
+      t when t in [@tag_fvar, @tag_bvar, @tag_comb, @tag_skolem] ->
+        1
+
+      @tag_not ->
+        1 + elixir_conj_weight(arena, left, conj_syms, non_conj_w)
+
+      t when t in [@tag_lam, @tag_forall] ->
+        1 + elixir_conj_weight(arena, right, conj_syms, non_conj_w)
+
+      t when t in [@tag_app, @tag_eq, @tag_or] ->
+        1 + elixir_conj_weight(arena, left, conj_syms, non_conj_w) +
+          elixir_conj_weight(arena, right, conj_syms, non_conj_w)
+
+      _ ->
+        1
+    end
+  end
+
   # Computed once per node when it is interned; children are interned first.
   defp node_kbo_meta(arena, meta, {tag, flags, _ty_id, left, right}) do
     case tag do

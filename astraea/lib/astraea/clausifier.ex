@@ -1645,8 +1645,13 @@ defmodule Astraea.Clausifier do
 
   # Renames the NNF tree; returns the main tree followed by the definition trees
   # `~d(X1, ..., Xn) | S` that were introduced (already renamed themselves).
+  # Only variables shared with sibling disjunction branches (`ctx_vars`) become
+  # parameters of `d`; variables occurring solely inside `S` remain locally
+  # universally quantified inside `S` (miniscoped Plaisted-Greenbaum renaming),
+  # avoiding spurious extra predicate arguments that block AVATAR splitting and
+  # cause combinatorial resolution blowups.
   defp rename_formula(%Arena{} = arena, tree, st) do
-    {arena, tree, st, defs} = rename(arena, tree, st, [])
+    {arena, tree, st, defs} = rename(arena, tree, MapSet.new(), st, [])
     {arena, [tree | Enum.reverse(defs)], st}
   end
 
@@ -1654,12 +1659,14 @@ defmodule Astraea.Clausifier do
   # `size(a) * size(b) > size(a) + size(b) + threshold`. Following
   # `FormulaRenaming.apply`, an already defined `a` is reused instead. Renaming a
   # literal gains nothing, which also keeps negative thresholds terminating.
-  defp rename(arena, {:or, a, b}, st, defs) do
+  defp rename(arena, {:or, a, b}, ctx_vars, st, defs) do
     sa = cnf_size(a)
     sb = cnf_size(b)
 
     if sa * sb > sa + sb + st.threshold and (renamable?(a) or renamable?(b)) do
-      {arena, a_def} = if renamable?(a), do: def_atom(arena, a), else: {arena, nil}
+      ctx_a = MapSet.union(ctx_vars, tree_fvars(arena, b))
+      ctx_b = MapSet.union(ctx_vars, tree_fvars(arena, a))
+      {arena, a_def} = if renamable?(a), do: def_atom(arena, a, ctx_a), else: {arena, nil}
 
       {arena, tree, st, defs} =
         cond do
@@ -1667,29 +1674,31 @@ defmodule Astraea.Clausifier do
             {arena, {:or, {:lit, :pos, elem(a_def, 1)}, b}, st, defs}
 
           renamable?(b) ->
-            {arena, lit, st, defs} = define(arena, b, st, defs)
+            {arena, lit, st, defs} = define(arena, b, ctx_b, st, defs)
             {arena, {:or, a, lit}, st, defs}
 
           true ->
-            {arena, lit, st, defs} = define(arena, a, st, defs)
+            {arena, lit, st, defs} = define(arena, a, ctx_a, st, defs)
             {arena, {:or, lit, b}, st, defs}
         end
 
-      rename(arena, tree, st, defs)
+      rename(arena, tree, ctx_vars, st, defs)
     else
-      {arena, a2, st, defs} = rename(arena, a, st, defs)
-      {arena, b2, st, defs} = rename(arena, b, st, defs)
+      ctx_a = MapSet.union(ctx_vars, tree_fvars(arena, b))
+      ctx_b = MapSet.union(ctx_vars, tree_fvars(arena, a))
+      {arena, a2, st, defs} = rename(arena, a, ctx_a, st, defs)
+      {arena, b2, st, defs} = rename(arena, b, ctx_b, st, defs)
       {arena, {:or, a2, b2}, st, defs}
     end
   end
 
-  defp rename(arena, {:and, a, b}, st, defs) do
-    {arena, a2, st, defs} = rename(arena, a, st, defs)
-    {arena, b2, st, defs} = rename(arena, b, st, defs)
+  defp rename(arena, {:and, a, b}, ctx_vars, st, defs) do
+    {arena, a2, st, defs} = rename(arena, a, ctx_vars, st, defs)
+    {arena, b2, st, defs} = rename(arena, b, ctx_vars, st, defs)
     {arena, {:and, a2, b2}, st, defs}
   end
 
-  defp rename(arena, tree, st, defs), do: {arena, tree, st, defs}
+  defp rename(arena, tree, _ctx_vars, st, defs), do: {arena, tree, st, defs}
 
   defp renamable?({:and, _, _}), do: true
   defp renamable?({:or, _, _}), do: true
@@ -1701,30 +1710,41 @@ defmodule Astraea.Clausifier do
   defp cnf_size(:top), do: 0
   defp cnf_size(_), do: 1
 
-  # Replaces `sub` by its definition atom; the definition `~d(X1, ..., Xn) | sub`
-  # is emitted once per symbol (`renamingCash`), renamed in turn.
-  defp define(arena, sub, st, defs) do
-    {arena, {name, atom}} = def_atom(arena, sub)
+  # Replaces `sub` by its definition atom; the definition `~d(Z1, ..., Zk) | sub`
+  # is emitted once per symbol (`renamingCash`), renamed in turn at top level.
+  defp define(arena, sub, ctx_vars, st, defs) do
+    {arena, {name, atom}} = def_atom(arena, sub, ctx_vars)
 
     if MapSet.member?(st.defined, name) do
       {arena, {:lit, :pos, atom}, st, defs}
     else
       st = %{st | defined: MapSet.put(st.defined, name), definitions: st.definitions + 1}
-      {arena, def_tree, st, defs} = rename(arena, {:or, {:lit, :neg, atom}, sub}, st, defs)
+
+      {arena, def_tree, st, defs} =
+        rename(arena, {:or, {:lit, :neg, atom}, sub}, MapSet.new(), st, defs)
+
       {arena, {:lit, :pos, atom}, st, [def_tree | defs]}
     end
   end
 
   # Content-addressed definition symbol: `d = def_<hash>` with
-  # `hash = sha256(^ [X1, ..., Xn]: S)` over `Arena.canonical_bytes/2`, where `S` is
-  # the subformula as a term and `X1, ..., Xn` its free variables in order of first
-  # occurrence. Returns `{name, d @ X1 @ ... @ Xn}`.
-  defp def_atom(arena, sub) do
+  # `hash = sha256(^ [Z1, ..., Zk]: ! [Y1, ..., Ym]: S)` over `Arena.canonical_bytes/2`,
+  # where `Z1, ..., Zk` are the free variables of `S` shared with `ctx_vars` and
+  # `Y1, ..., Ym` are the variables local to `S` (universally closed inside `d`).
+  # Returns `{name, d @ Z1 @ ... @ Zk}`.
+  defp def_atom(arena, sub, ctx_vars) do
     {arena, body} = tree_to_term(arena, sub)
-    fvars = ordered_fvars(arena, body, [])
+    all_fvars = ordered_fvars(arena, body, [])
+    {shared_fvars, local_fvars} = Enum.split_with(all_fvars, &MapSet.member?(ctx_vars, &1))
+
+    {arena, quantified} =
+      Enum.reduce(Enum.reverse(local_fvars), {arena, body}, fn fv, {ar, acc} ->
+        {ar, abs} = Arena.abstract_subterm(ar, acc, fv)
+        Arena.mk_forall(ar, Arena.type_of(ar, fv), abs)
+      end)
 
     {arena, closed} =
-      Enum.reduce(Enum.reverse(fvars), {arena, body}, fn fv, {ar, acc} ->
+      Enum.reduce(Enum.reverse(shared_fvars), {arena, quantified}, fn fv, {ar, acc} ->
         {ar, abs} = Arena.abstract_subterm(ar, acc, fv)
         Arena.mk_lam(ar, Arena.type_of(ar, fv), abs)
       end)
@@ -1734,9 +1754,43 @@ defmodule Astraea.Clausifier do
     {arena, d} = Arena.mk_const(arena, name, Arena.type_of(arena, closed))
 
     {arena, atom} =
-      Enum.reduce(fvars, {arena, d}, fn fv, {ar, acc} -> Arena.mk_app(ar, acc, fv) end)
+      Enum.reduce(shared_fvars, {arena, d}, fn fv, {ar, acc} -> Arena.mk_app(ar, acc, fv) end)
 
     {arena, {name, atom}}
+  end
+
+  defp tree_fvars(arena, tree), do: tree_fvars(arena, tree, MapSet.new())
+
+  defp tree_fvars(arena, {:lit, _pol, id}, acc), do: collect_fvars_set(arena, id, acc)
+
+  defp tree_fvars(arena, {op, l, r}, acc) when op in [:and, :or] do
+    tree_fvars(arena, r, tree_fvars(arena, l, acc))
+  end
+
+  defp tree_fvars(_arena, _leaf, acc), do: acc
+
+  defp collect_fvars_set(arena, term_id, acc) do
+    {tag, flags, _ty, left, right} = Arena.get_node(arena, term_id)
+
+    cond do
+      Bitwise.band(flags, 2) == 0 ->
+        acc
+
+      tag == @tag_fvar ->
+        MapSet.put(acc, term_id)
+
+      tag == @tag_not ->
+        collect_fvars_set(arena, left, acc)
+
+      tag in [@tag_lam, @tag_forall] ->
+        collect_fvars_set(arena, right, acc)
+
+      tag in [@tag_app, @tag_eq, @tag_or] ->
+        collect_fvars_set(arena, right, collect_fvars_set(arena, left, acc))
+
+      true ->
+        acc
+    end
   end
 
   defp tree_to_term(arena, {:lit, :pos, id}), do: {arena, id}

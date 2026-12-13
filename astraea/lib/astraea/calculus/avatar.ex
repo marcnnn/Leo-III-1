@@ -120,8 +120,278 @@ defmodule Astraea.Calculus.Avatar do
         {:ok, [], empty_id}
 
       nil ->
-        do_prop_resolve(clauses_map, next_id, [], next_id + @max_resolvents)
+        case cdcl_refute(clauses_map, next_id, next_id + @max_resolvents) do
+          {:ok, steps, empty_id} -> {:ok, steps, empty_id}
+          :error -> do_prop_resolve(clauses_map, next_id, [], next_id + @max_resolvents)
+        end
     end
+  end
+
+  # Proof-producing 1-UIP CDCL propositional refuter.
+  # Every conflict-analysis resolution step emits `{:resolve, id, pos_id, neg_id, {:pos, atom}}`,
+  # certifying complex propositional/pigeonhole AVATAR refutations (e.g. `SYO505^1`) in O(conflicts)
+  # instead of Davis-Putnam's exponential variable-elimination blowup.
+  defp cdcl_refute(clauses, next_id, stop) do
+    st = %{
+      clauses: clauses,
+      next_id: next_id,
+      steps: [],
+      stop: stop,
+      assign: %{},
+      levels: %{},
+      trail: [],
+      level: 0
+    }
+
+    cdcl_loop(st)
+  end
+
+  defp cdcl_loop(%{next_id: nid, stop: stop}) when nid >= stop, do: :error
+
+  defp cdcl_loop(st) do
+    case cdcl_propagate(st) do
+      {:conflict, conf_cid, st1} ->
+        if st1.level == 0 do
+          case resolve_level0_conflict(st1, conf_cid, st1.trail) do
+            {:ok, empty_id, st2} -> {:ok, Enum.reverse(st2.steps), empty_id}
+            :error -> :error
+          end
+        else
+          case analyze_1uip(st1, conf_cid, st1.trail) do
+            {:ok, learned_cid, st2} ->
+              learned_lits = Map.fetch!(st2.clauses, learned_cid)
+
+              if MapSet.size(learned_lits) == 0 do
+                {:ok, Enum.reverse(st2.steps), learned_cid}
+              else
+                bt_level =
+                  learned_lits
+                  |> Enum.map(fn {_pol, a} -> Map.get(st2.levels, a, 0) end)
+                  |> Enum.reject(&(&1 == st2.level))
+                  |> Enum.max(fn -> 0 end)
+
+                st3 = cdcl_backtrack(st2, bt_level)
+                cdcl_loop(st3)
+              end
+
+            :error ->
+              :error
+          end
+        end
+
+      {:ok, st1} ->
+        case pick_cdcl_atom(st1.clauses, st1.assign) do
+          nil ->
+            :error
+
+          {atom, val} ->
+            lvl = st1.level + 1
+
+            st2 = %{
+              st1
+              | level: lvl,
+                assign: Map.put(st1.assign, atom, val),
+                levels: Map.put(st1.levels, atom, lvl),
+                trail: [{atom, val, lvl, nil} | st1.trail]
+            }
+
+            cdcl_loop(st2)
+        end
+    end
+  end
+
+  defp cdcl_propagate(st) do
+    scan =
+      Enum.reduce_while(st.clauses, :none, fn {cid, lits}, _acc ->
+        case eval_prop_clause(lits, st.assign) do
+          :sat -> {:cont, :none}
+          :conflict -> {:halt, {:conflict, cid}}
+          {:unit, pol, atom} -> {:halt, {:unit, cid, pol, atom}}
+          :open -> {:cont, :none}
+        end
+      end)
+
+    case scan do
+      :none ->
+        {:ok, st}
+
+      {:conflict, cid} ->
+        {:conflict, cid, st}
+
+      {:unit, cid, pol, atom} ->
+        val = pol == :pos
+
+        st2 = %{
+          st
+          | assign: Map.put(st.assign, atom, val),
+            levels: Map.put(st.levels, atom, st.level),
+            trail: [{atom, val, st.level, cid} | st.trail]
+        }
+
+        cdcl_propagate(st2)
+    end
+  end
+
+  defp resolve_level0_conflict(st, cid, trail) do
+    lits = Map.fetch!(st.clauses, cid)
+
+    cond do
+      MapSet.size(lits) == 0 ->
+        {:ok, cid, st}
+
+      trail == [] ->
+        :error
+
+      true ->
+        [{atom, val, _lvl, reason_cid} | rest] = trail
+        opp = if val, do: {:neg, atom}, else: {:pos, atom}
+
+        if reason_cid != nil and MapSet.member?(lits, opp) do
+          {pos_id, neg_id} = if val, do: {reason_cid, cid}, else: {cid, reason_cid}
+
+          case emit_prop_resolve(st, pos_id, neg_id, atom) do
+            {:ok, res_id, st2} -> resolve_level0_conflict(st2, res_id, rest)
+            :error -> :error
+          end
+        else
+          resolve_level0_conflict(st, cid, rest)
+        end
+    end
+  end
+
+  defp analyze_1uip(st, cid, trail) do
+    lits = Map.fetch!(st.clauses, cid)
+    lvl = st.level
+
+    at_lvl =
+      Enum.count(lits, fn {_pol, a} -> Map.get(st.levels, a, 0) == lvl end)
+
+    cond do
+      at_lvl <= 1 ->
+        {:ok, cid, st}
+
+      trail == [] ->
+        :error
+
+      true ->
+        [{atom, val, t_lvl, reason_cid} | rest] = trail
+        opp = if val, do: {:neg, atom}, else: {:pos, atom}
+
+        if t_lvl == lvl and reason_cid != nil and MapSet.member?(lits, opp) do
+          {pos_id, neg_id} = if val, do: {reason_cid, cid}, else: {cid, reason_cid}
+
+          case emit_prop_resolve(st, pos_id, neg_id, atom) do
+            {:ok, res_id, st2} -> analyze_1uip(st2, res_id, rest)
+            :error -> :error
+          end
+        else
+          analyze_1uip(st, cid, rest)
+        end
+    end
+  end
+
+  defp cdcl_backtrack(st, target_lvl) do
+    {dropped, kept} =
+      Enum.split_while(st.trail, fn {_atom, _val, lvl, _reason} -> lvl > target_lvl end)
+
+    {assign, levels} =
+      Enum.reduce(dropped, {st.assign, st.levels}, fn {atom, _val, _lvl, _r}, {a, l} ->
+        {Map.delete(a, atom), Map.delete(l, atom)}
+      end)
+
+    %{st | assign: assign, levels: levels, trail: kept, level: target_lvl}
+  end
+
+  defp eval_prop_clause(lits, assign) do
+    Enum.reduce_while(lits, :conflict, fn {pol, atom}, acc ->
+      case Map.fetch(assign, atom) do
+        {:ok, val} ->
+          if (pol == :pos and val) or (pol == :neg and not val) do
+            {:halt, :sat}
+          else
+            {:cont, acc}
+          end
+
+        :error ->
+          case acc do
+            :conflict -> {:cont, {:unit, pol, atom}}
+            {:unit, _, _} -> {:halt, :open}
+          end
+      end
+    end)
+  end
+
+  defp pick_cdcl_atom(clauses, assign) do
+    # Score unassigned atoms by Jeroslow-Wang weight across unsatisfied clauses.
+    scores =
+      Enum.reduce(clauses, %{}, fn {_cid, lits}, acc ->
+        case open_clause_lits(lits, assign) do
+          :sat ->
+            acc
+
+          [] ->
+            acc
+
+          open ->
+            w =
+              case length(open) do
+                1 -> 16
+                2 -> 8
+                3 -> 4
+                4 -> 2
+                _ -> 1
+              end
+
+            Enum.reduce(open, acc, fn {pol, a}, m ->
+              {p, n} = Map.get(m, a, {0, 0})
+              if pol == :pos, do: Map.put(m, a, {p + w, n}), else: Map.put(m, a, {p, n + w})
+            end)
+        end
+      end)
+
+    if map_size(scores) == 0 do
+      nil
+    else
+      {atom, {p, n}} = Enum.max_by(scores, fn {_a, {p, n}} -> p + n + min(p, n) * 2 end)
+      {atom, p >= n}
+    end
+  end
+
+  defp open_clause_lits(lits, assign) do
+    Enum.reduce_while(lits, [], fn {pol, atom} = lit, acc ->
+      case Map.fetch(assign, atom) do
+        {:ok, val} ->
+          if (pol == :pos and val) or (pol == :neg and not val),
+            do: {:halt, :sat},
+            else: {:cont, acc}
+
+        :error ->
+          {:cont, [lit | acc]}
+      end
+    end)
+  end
+
+  defp emit_prop_resolve(%{next_id: nid, stop: stop}, _pos_id, _neg_id, _atom)
+       when nid >= stop,
+       do: :error
+
+  defp emit_prop_resolve(st, pos_id, neg_id, atom) do
+    p_lits = Map.fetch!(st.clauses, pos_id)
+    n_lits = Map.fetch!(st.clauses, neg_id)
+
+    res_lits =
+      MapSet.union(MapSet.delete(p_lits, {:pos, atom}), MapSet.delete(n_lits, {:neg, atom}))
+
+    nid = st.next_id
+    step = {:resolve, nid, pos_id, neg_id, {:pos, atom}}
+
+    {:ok, nid,
+     %{
+       st
+       | clauses: Map.put(st.clauses, nid, res_lits),
+         next_id: nid + 1,
+         steps: [step | st.steps]
+     }}
   end
 
   defp do_prop_resolve(_clauses, next_id, _steps_acc, stop) when next_id >= stop, do: :error

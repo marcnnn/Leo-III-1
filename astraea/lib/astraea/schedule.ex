@@ -70,13 +70,13 @@ defmodule Astraea.Schedule do
     {:inline_prim_subst, 0.25},
     {:eval_reflection, 0.20},
     {:broad_deep_unify, 0.25},
-    {:tight_neg_select, 0.35},
+    {:tight_neg_select, 0.45},
     {:wide_sine_weight, 0.25},
     {:induction, 0.20}
   ]
   @long_one_core_phase2 [
     {:complete_saturation, 1.05},
-    {:goal_standard, 1.55},
+    {:goal_standard, 1.45},
     {:broad_breadth, 1.15},
     {:fluid, 0.40}
   ]

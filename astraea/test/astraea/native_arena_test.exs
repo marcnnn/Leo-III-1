@@ -522,4 +522,77 @@ defmodule Astraea.NativeArenaTest do
       assert l == r
     end
   end
+
+  test "conjecture-relative symbol weight matches between Elixir and NativeArena" do
+    ex = Arena.new()
+    {ex, ty_io} = Arena.intern_type(ex, {:arrow, :i, :o})
+    {ex, p} = Arena.mk_const(ex, "p", ty_io)
+    {ex, q} = Arena.mk_const(ex, "q", ty_io)
+    {ex, a} = Arena.mk_const(ex, "a", :i)
+    {ex, b} = Arena.mk_const(ex, "b", :i)
+    {ex, pa} = Arena.mk_app(ex, p, a)
+    {ex, qb} = Arena.mk_app(ex, q, b)
+
+    {1, _, _, p_sym, _} = Arena.get_node(ex, p)
+    {1, _, _, a_sym, _} = Arena.get_node(ex, a)
+    conj_syms = MapSet.new([p_sym, a_sym])
+
+    nat = Arena.to_native(ex)
+    :ok = Arena.set_conj_syms(nat, MapSet.to_list(conj_syms), 4)
+
+    w_ex = Arena.clause_conj_weight(ex, [pa, qb], conj_syms, 4)
+    w_nat = Arena.clause_conj_weight(nat, [pa, qb], conj_syms, 4)
+    assert w_ex == w_nat
+    # pa = 1(app) + 1(p) + 1(a) = 3; qb = 1(app) + 4(q) + 4(b) = 9 -> 12
+    assert w_nat == 12
+    assert Arena.clause_conj_weight(nat, [pa], conj_syms, 4) <
+             Arena.clause_conj_weight(nat, [qb], conj_syms, 4)
+  end
+
+  test "opt10 LCF-verified proofs: binary choice, functional choice, bool-domain ext, and DER" do
+    alias Astraea.{ProofChecker, Prover, TptpLower}
+
+    cases = [
+      # 1. Functional Hilbert choice (AC3-style)
+      """
+      thf(a_t, type, a: $tType).
+      thf(b_t, type, b: $tType).
+      thf(r_t, type, r: a > b > $o).
+      thf(c, conjecture,
+        ? [G: a > b]: ! [X: a]: ((? [Y: b]: (r @ X @ Y)) => (r @ X @ (G @ X)))).
+      """,
+      # 2. Binary curried choice
+      """
+      thf(a_t, type, a: $tType).
+      thf(b_t, type, b: $tType).
+      thf(c, conjecture,
+        ? [F: (a > b > $o) > a, G: (a > b > $o) > b]:
+        ! [R: a > b > $o]:
+          ((? [X: a, Y: b]: (R @ X @ Y)) => (R @ (F @ R) @ (G @ R)))).
+      """,
+      # 3. Boolean-domain extensionality on `$o > $o`
+      """
+      thf(c, conjecture,
+        ! [F: $o > $o, G: $o > $o]:
+          (((F @ $true) = (G @ $true) & (F @ $false) = (G @ $false)) => (F = G))).
+      """,
+      # 4. Eager Destructive Equality Resolution (DER)
+      """
+      thf(p_t, type, p: $i > $i > $o).
+      thf(a_t, type, a: $i).
+      thf(ax, axiom, ! [X: $i, Y: $i]: ((X = a & Y = a) => (p @ X @ Y))).
+      thf(c, conjecture, p @ a @ a).
+      """
+    ]
+
+    for src <- cases do
+      {:ok, lowered} = TptpLower.from_string(src)
+      assert {:proved, _steps, _stats} =
+               Prover.prove_lowered(lowered,
+                 timeout_ms: 3_000,
+                 avatar: true,
+                 constraint_resolution: true
+               )
+    end
+  end
 end

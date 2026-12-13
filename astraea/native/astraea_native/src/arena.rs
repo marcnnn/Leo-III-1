@@ -245,6 +245,9 @@ pub struct NativeArena {
     pub symbol_index: FxHashMap<String, u32>,
     pub norm_memo: Vec<u32>,
     pub kbo_meta: Vec<Option<KboMeta>>,
+    pub conj_syms: FxHashSet<u32>,
+    pub non_conj_weight: u32,
+    pub conj_weight_memo: Vec<u32>,
     pub true_sym_id: Option<u32>,
     pub false_sym_id: Option<u32>,
 }
@@ -307,6 +310,7 @@ impl NativeArena {
 
         let norm_memo = vec![UNCOMPUTED_NORM; n_nodes];
         let kbo_meta = vec![None; n_nodes];
+        let conj_weight_memo = vec![0u32; n_nodes];
 
         Ok(Self {
             nodes,
@@ -317,6 +321,9 @@ impl NativeArena {
             symbol_index,
             norm_memo,
             kbo_meta,
+            conj_syms: FxHashSet::default(),
+            non_conj_weight: 4,
+            conj_weight_memo,
             true_sym_id,
             false_sym_id,
         })
@@ -363,6 +370,7 @@ impl NativeArena {
         self.node_index.insert(node, id);
         self.norm_memo.push(UNCOMPUTED_NORM);
         self.kbo_meta.push(None);
+        self.conj_weight_memo.push(0);
         id
     }
 
@@ -1134,6 +1142,99 @@ impl NativeArena {
             }
         }
         self.kbo_meta[root as usize].as_ref().unwrap()
+    }
+
+    pub fn set_conj_syms(&mut self, syms: &[u32], non_conj_weight: u32) {
+        self.conj_syms.clear();
+        for &s in syms {
+            self.conj_syms.insert(s);
+        }
+        self.non_conj_weight = non_conj_weight.max(1);
+        self.conj_weight_memo.fill(0);
+    }
+
+    pub fn term_conj_weight(&mut self, root: u32) -> u32 {
+        if self.conj_syms.is_empty() {
+            return self.ensure_kbo_meta(root).weight.min(u32::MAX as u64) as u32;
+        }
+        if self.conj_weight_memo[root as usize] != 0 {
+            return self.conj_weight_memo[root as usize];
+        }
+        let mut stack: Vec<(u32, bool)> = vec![(root, false)];
+        while let Some((id, post)) = stack.pop() {
+            if self.conj_weight_memo[id as usize] != 0 {
+                continue;
+            }
+            let n = self.get(id);
+            if !post {
+                match n.tag {
+                    TAG_CONST => {
+                        let w = if self.conj_syms.contains(&n.left)
+                            || self.true_sym_id == Some(n.left)
+                            || self.false_sym_id == Some(n.left)
+                        {
+                            1
+                        } else {
+                            self.non_conj_weight
+                        };
+                        self.conj_weight_memo[id as usize] = w;
+                    }
+                    TAG_FVAR | TAG_BVAR | TAG_COMB | TAG_SKOLEM => {
+                        self.conj_weight_memo[id as usize] = 1;
+                    }
+                    TAG_NOT => {
+                        let cw = self.conj_weight_memo[n.left as usize];
+                        if cw != 0 {
+                            self.conj_weight_memo[id as usize] = 1u32.saturating_add(cw);
+                        } else {
+                            stack.push((id, true));
+                            stack.push((n.left, false));
+                        }
+                    }
+                    TAG_LAM | TAG_FORALL => {
+                        let cw = self.conj_weight_memo[n.right as usize];
+                        if cw != 0 {
+                            self.conj_weight_memo[id as usize] = 1u32.saturating_add(cw);
+                        } else {
+                            stack.push((id, true));
+                            stack.push((n.right, false));
+                        }
+                    }
+                    TAG_APP | TAG_EQ | TAG_OR => {
+                        let lw = self.conj_weight_memo[n.left as usize];
+                        let rw = self.conj_weight_memo[n.right as usize];
+                        if lw != 0 && rw != 0 {
+                            self.conj_weight_memo[id as usize] =
+                                1u32.saturating_add(lw).saturating_add(rw);
+                        } else {
+                            stack.push((id, true));
+                            if rw == 0 {
+                                stack.push((n.right, false));
+                            }
+                            if lw == 0 && n.left != n.right {
+                                stack.push((n.left, false));
+                            }
+                        }
+                    }
+                    _ => {
+                        self.conj_weight_memo[id as usize] = 1;
+                    }
+                }
+            } else {
+                let w = match n.tag {
+                    TAG_NOT => 1u32.saturating_add(self.conj_weight_memo[n.left as usize]),
+                    TAG_LAM | TAG_FORALL => {
+                        1u32.saturating_add(self.conj_weight_memo[n.right as usize])
+                    }
+                    TAG_APP | TAG_EQ | TAG_OR => 1u32
+                        .saturating_add(self.conj_weight_memo[n.left as usize])
+                        .saturating_add(self.conj_weight_memo[n.right as usize]),
+                    _ => 1,
+                };
+                self.conj_weight_memo[id as usize] = w;
+            }
+        }
+        self.conj_weight_memo[root as usize]
     }
 
     fn kbo_compare(&mut self, root_s: u32, root_t: u32) -> KboOrd {
@@ -3746,4 +3847,34 @@ pub fn nif_arena_canonical_clause_sig<'a>(
         out.push((pol, bin.release(env)).encode(env));
     }
     Ok(out.encode(env))
+}
+
+#[rustler::nif]
+pub fn nif_arena_set_conj_syms(
+    res: ResourceArc<NativeArenaResource>,
+    syms: Vec<u32>,
+    non_conj_weight: u32,
+) -> NifResult<Atom> {
+    let mut guard = res
+        .inner
+        .lock()
+        .map_err(|_| rustler::Error::Term(Box::new(atoms::err_lock_poisoned())))?;
+    guard.set_conj_syms(&syms, non_conj_weight);
+    Ok(atoms::ok())
+}
+
+#[rustler::nif]
+pub fn nif_arena_clause_conj_weight(
+    res: ResourceArc<NativeArenaResource>,
+    atom_ids: Vec<u32>,
+) -> NifResult<u64> {
+    let mut guard = res
+        .inner
+        .lock()
+        .map_err(|_| rustler::Error::Term(Box::new(atoms::err_lock_poisoned())))?;
+    let mut total: u64 = 0;
+    for aid in atom_ids {
+        total = total.saturating_add(guard.term_conj_weight(aid) as u64);
+    }
+    Ok(total)
 }

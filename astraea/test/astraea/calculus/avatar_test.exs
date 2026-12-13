@@ -184,4 +184,38 @@ defmodule Astraea.Calculus.AvatarTest do
       assert {:error, _} = ProofChecker.derive_steps(arena, steps)
     end
   end
+
+  test "resolve_propositional_unsat certifies PHP(5,4) via 1-UIP CDCL and passes ProofChecker",
+       %{arena: arena} do
+    alias Astraea.ProofChecker
+
+    # 5 pigeons into 4 holes: 20 propositional atoms, 5 + 4*10 = 45 clauses.
+    {arena, vars} =
+      Enum.reduce(1..5, {arena, %{}}, fn p, {ar, acc} ->
+        Enum.reduce(1..4, {ar, acc}, fn h, {ar2, acc2} ->
+          {ar3, atom} = Arena.mk_const(ar2, "p_#{p}_#{h}", :o)
+          {ar3, Map.put(acc2, {p, h}, atom)}
+        end)
+      end)
+
+    pigeon_clauses =
+      for p <- 1..5 do
+        MapSet.new(for h <- 1..4, do: {:pos, vars[{p, h}]})
+      end
+
+    hole_clauses =
+      for h <- 1..4, p1 <- 1..4, p2 <- (p1 + 1)..5 do
+        MapSet.new([{:neg, vars[{p1, h}]}, {:neg, vars[{p2, h}]}])
+      end
+
+    all_clauses = pigeon_clauses ++ hole_clauses
+    indexed = Enum.with_index(all_clauses, 1)
+    clauses_map = Map.new(indexed, fn {cl, id} -> {id, cl} end)
+    next_id = length(all_clauses) + 1
+
+    assert {:ok, res_steps, _empty_id} = Avatar.resolve_propositional_unsat(clauses_map, next_id)
+
+    axiom_steps = Enum.map(indexed, fn {cl, id} -> {:axiom, id, cl} end)
+    assert :ok == ProofChecker.verify_refutation(arena, axiom_steps ++ res_steps)
+  end
 end

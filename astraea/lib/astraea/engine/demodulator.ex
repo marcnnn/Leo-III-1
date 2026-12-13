@@ -126,9 +126,9 @@ defmodule Astraea.Engine.Demodulator do
   the subterms no rule of `index` rewrites, whatever clause they occur in (no
   match, or the instance is not smaller). Valid as long as no rule is added.
   """
-  @spec find_redex(Arena.t(), DiscriminationTree.t(), map(), MapSet.t()) ::
+  @spec find_redex(Arena.t(), DiscriminationTree.t(), map(), MapSet.t(), boolean()) ::
           {:ok, Arena.t(), map(), MapSet.t()} | {:none, Arena.t(), MapSet.t()}
-  def find_redex(%Arena{} = arena, index, item, dead) do
+  def find_redex(%Arena{} = arena, index, item, dead, allow_cross_guards? \\ false) do
     Enum.reduce_while(item.lits, {:none, arena, dead}, fn {_pol, atom} = lit, {:none, ar, dead} ->
       ar
       |> redex_positions(atom)
@@ -136,7 +136,7 @@ defmodule Astraea.Engine.Demodulator do
         if MapSet.member?(dead, sub) do
           {:cont, acc}
         else
-          case rewrite_at(ar, index, item, lit, sub) do
+          case rewrite_at(ar, index, item, lit, sub, allow_cross_guards?) do
             {:ok, ar, redex} -> {:halt, {:ok, ar, redex, dead}}
             {:none, ar, :dead} -> {:cont, {:none, ar, MapSet.put(dead, sub)}}
             {:none, ar, :live} -> {:cont, {:none, ar, dead}}
@@ -152,7 +152,7 @@ defmodule Astraea.Engine.Demodulator do
 
   # `{:none, arena, :dead}` when every candidate rule fails for a reason that does
   # not depend on the clause or literal (`find_redex/4`), else `:live`.
-  defp rewrite_at(arena, index, item, lit, sub) do
+  defp rewrite_at(arena, index, item, lit, sub, allow_cross_guards?) do
     index
     |> DiscriminationTree.lookup(arena, :rule, sub)
     |> Enum.reduce_while({:none, arena, :dead}, fn rule, {:none, ar, status} ->
@@ -160,7 +160,7 @@ defmodule Astraea.Engine.Demodulator do
       ord = Map.get(rule, :ordering, :kbo)
 
       with {:clause, true} <- {:clause, rule.id != item.id},
-           {:clause, true} <- {:clause, guards_within?(rule.item, item)},
+           {:clause, true} <- {:clause, allow_cross_guards? or guards_within?(rule.item, item)},
            {:clause, true} <- {:clause, not is_bool_rule or sub != elem(lit, 1)},
            {:ok, subst} <- Arena.match_pattern(ar, rule.lhs, sub),
            true <- idempotent?(ar, subst),

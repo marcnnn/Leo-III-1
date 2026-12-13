@@ -393,25 +393,19 @@ defmodule Astraea.Engine.CdclSat do
     clause = Map.get(solver.clauses, conflict_cid, [])
     current_level = solver.decision_level
 
-    # Collect literals from current decision level
-    lits_at_level =
-      Enum.filter(clause, fn l ->
+    learned_raw = resolve_1_uip(solver, Enum.uniq(clause), current_level)
+
+    {at_curr, lower} =
+      Enum.split_with(learned_raw, fn l ->
         Map.get(solver.trail_levels, abs(l), 0) == current_level
       end)
 
-    backtrack_level =
-      clause
-      |> Enum.map(&Map.get(solver.trail_levels, abs(&1), 0))
-      |> Enum.reject(&(&1 == current_level))
-      |> Enum.max(fn -> 0 end)
+    learned = at_curr ++ lower
 
-    learned =
-      if length(lits_at_level) <= 1 do
-        clause
-      else
-        # Resolve backwards along trail
-        resolve_1_uip(solver, clause, current_level)
-      end
+    backtrack_level =
+      lower
+      |> Enum.map(&Map.get(solver.trail_levels, abs(&1), 0))
+      |> Enum.max(fn -> 0 end)
 
     {learned, backtrack_level}
   end

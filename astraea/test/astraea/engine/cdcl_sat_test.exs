@@ -160,5 +160,43 @@ defmodule Astraea.Engine.CdclSatTest do
       assert model[1] == false
       assert model[2] == true
     end
+
+    test "multi-conflict satisfiable formula backtracks to 1-UIP level without false UNSAT" do
+      # Satisfiable formula where early decisions (1=true, 2=true, 3=true) hit
+      # multi-level conflicts requiring 1-UIP resolution and non-chronological
+      # backtracking (regression test for analyze_conflict asserting-literal order).
+      clauses = [
+        [1, 2, 3],
+        [-1, 4],
+        [-1, 5],
+        [-4, -5, 6],
+        [-6, 7],
+        [-6, -7, 8],
+        [-8, -1, 9],
+        [-8, -1, -9],
+        [-2, 10],
+        [-10, 11],
+        [-10, -11, 12],
+        [-12, -2, 13],
+        [-12, -2, -13],
+        [-3, 14],
+        [-14, 15]
+      ]
+
+      solver =
+        Enum.reduce(clauses, CdclSat.new(), fn c, s ->
+          {:ok, s} = CdclSat.add_clause(s, c)
+          s
+        end)
+
+      assert {:sat, model, _solver} = CdclSat.solve(solver)
+
+      for c <- clauses do
+        assert Enum.any?(c, fn lit ->
+                 val = Map.get(model, abs(lit), false)
+                 if lit > 0, do: val, else: not val
+               end)
+      end
+    end
   end
 end

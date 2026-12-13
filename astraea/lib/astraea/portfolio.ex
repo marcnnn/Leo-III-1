@@ -97,6 +97,7 @@ defmodule Astraea.Portfolio do
          sine_limit: 55,
          inline_bridges: false,
          scoring_mode: :goal_directed,
+         conj_weight: 4,
          max_clause_lits: 8,
          max_clause_weight: 60
        ]},
@@ -155,7 +156,8 @@ defmodule Astraea.Portfolio do
       {:induction, Keyword.merge(goal_opts, induction: true, unify_depth: 3)},
       funcspec_strategy(),
       eval_reflection_strategy(),
-      {:tight_neg_select, Keyword.put(tight_opts, :literal_selection, :neg_max)},
+      {:tight_neg_select,
+       Keyword.merge(tight_opts, literal_selection: :neg_max, renaming: true)},
       {:broad_deep_unify, Keyword.merge(broad_opts, unify_depth: 4, unifier_count: 4)},
       {:inline_prim_subst, Keyword.put(inline_opts, :prim_subst, 2)},
       {:goal_special_avatar, Keyword.merge(goal_opts, special_instances: true, avatar: true)},

@@ -232,6 +232,12 @@ defmodule Astraea.Native do
   def nif_arena_canonical_clause_sig(_arena_ref, _lits),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  def nif_arena_set_conj_syms(_arena_ref, _syms, _non_conj_weight),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def nif_arena_clause_conj_weight(_arena_ref, _atom_ids),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @doc """
   Packs a list of 16-lane feature vectors into a contiguous 64-byte-per-vector
   big-endian binary for `nif_fv_subsumes_batch/2`.

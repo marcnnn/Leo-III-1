@@ -133,6 +133,23 @@ defmodule Astraea.ClausifierLeoTest do
 
       assert TffPrinter.problem(arena, clauses) =~ name
     end
+
+    test "miniscoped renaming drops locally quantified variables from def symbol arity" do
+      src = """
+      thf(p_decl, type, p: $i > $o). thf(q_decl, type, q: $i > $o).
+      thf(r_decl, type, r: $i > $o). thf(s_decl, type, s: $i > $o).
+      thf(t_decl, type, t: $i > $o). thf(u_decl, type, u: $i > $o).
+      thf(ax, axiom,
+        (! [X: $i]: ((p @ X) & (q @ X) & (r @ X))) |
+        (! [Y: $i]: ((s @ Y) & (t @ Y) & (u @ Y)))).
+      """
+
+      {arena, clauses} = Clausifier.clausify(lower(src), renaming: true, renaming_threshold: 0)
+      [name | _] = def_names(arena, clauses)
+      thf = ThfPrinter.problem(arena, clauses)
+      # Disjuncts share no free variables, so the Tseitin symbol must be 0-ary `$o`.
+      assert thf =~ ~r/type, #{name}: \$o\)/
+    end
   end
 
   describe "Andrews equality" do
