@@ -24,7 +24,16 @@ changed, the measured effect and the commit. Benchmark claims follow
 - `Astraea.Relevance.Baselines` (SInE layer rank, MePo replay) and
   `Astraea.Relevance.BiEncoder` (the B0 model, training and scoring) moved out of
   `scripts/astraea_relevance_train.exs` so the bootstrap scripts share them; the
-  report reproduces within the seed ranges.
+  report reproduces within the seed ranges (`eaf04c6d`).
+- Bootstrap scripts for training on Astraea's own proofs (no external oracle):
+  `scripts/astraea_bootstrap_split.py` (pool and test lists),
+  `astraea_bootstrap_prepare.exs` (candidates, features, SInE and MePo rankings),
+  `astraea_bootstrap_prove.exs` (full schedule or premise slices from a ranking,
+  used-axiom extraction from the checked derivation, minimisation by re-proof; a
+  saturated slice is never reported as CounterSatisfiable),
+  `astraea_bootstrap_train.exs` (bi-encoder on the used sets, core + m check,
+  rankings for the next round), `scripts/bootstrap/relnn_job.sbatch` (allegro micro
+  arrays), and the pilot lists in `benchmarks/manifests/relevance_bootstrap_pilot_*`.
 
 ### Documentation
 - `Notes/neural_relevance_design.md`: encoder, state query, training targets, in-loop
