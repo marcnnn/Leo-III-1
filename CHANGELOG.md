@@ -21,6 +21,10 @@ changed, the measured effect and the commit. Benchmark claims follow
   (solved counts, discordant problems, time quantiles, failure classes) and
   `scripts/egap_oracle.exs` (oracle-axiom triage for any TPTP dialect: schedule on
   the full and the E-core problem, and every wide strategy alone on the core).
+- `scripts/egap_run_local.sh` (pinned parallel runs on a shared workstation),
+  `scripts/egap_strategy.exs` (one strategy alone through release `eval`, also the
+  ordered/`neg_max` and limit-free `goal_standard` variants) and
+  `scripts/egap_rules.py` (E inference-rule enrichment in E-only vs common proofs).
 
 ### Documentation
 - Thesis log Entry 028: irrelevant-axiom curve at opt12b. A single strategy loses

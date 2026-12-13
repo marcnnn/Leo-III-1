@@ -22,15 +22,16 @@ one() {
   for prov in ${PROVERS:-astraea eprover}; do
     if [ $prov = eprover ]; then cmd=($E --auto-schedule=1 -s --proof-object --cpu-limit=$TO $f)
     elif [ $prov = eprover_ho ]; then cmd=(/data/scratch/marcni/egap/tools/eprover-ho --auto-schedule=1 -s --proof-object --cpu-limit=$TO $f)
+    elif [[ $prov == s:* ]]; then cmd=(${A}_release eval "Code.eval_file(\"/data/scratch/marcni/egap/egap_strategy.exs\")" $f ${prov#s:} $((TO*1000)))
     else cmd=($A $f -t $TO -p); fi
     s=$(date +%s.%N)
-    timeout -k 5 $((TO+10)) "${cmd[@]}" > $OUT/out/${prov}_$p.out 2>&1
+    timeout -k 5 $((TO+10)) "${cmd[@]}" > $OUT/out/${prov#s:}_$p.out 2>&1
     rc=$?; e=$(date +%s.%N)
-    st=$(grep -m1 -oE '^[%#] SZS status [A-Za-z]+' $OUT/out/${prov}_$p.out | awk '{print $4}')
-    pr=$(grep -c -E '^[%#] SZS output start' $OUT/out/${prov}_$p.out)
+    st=$(grep -m1 -oE '^[%#] SZS status [A-Za-z]+' $OUT/out/${prov#s:}_$p.out | awk '{print $4}')
+    pr=$(grep -c -E '^[%#] SZS output start' $OUT/out/${prov#s:}_$p.out)
     printf '{"problem":"%s","prover":"%s","status":"%s","proof":%s,"wall_s":%.3f,"rc":%d,"node":"%s"}\n' \
       $p $prov "${st:-none}" $pr $(echo "$e - $s" | bc) $rc $(hostname) >> $OUT/res_$ID.jsonl
-    gzip -f $OUT/out/${prov}_$p.out
+    gzip -f $OUT/out/${prov#s:}_$p.out
   done
 }
 export -f one; export OUT TO E A TPTP ID PROVERS
