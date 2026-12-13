@@ -1,8 +1,8 @@
-# Astraea Performance Optimization Log & Next Steps (`opt1`–`opt5` → `opt6`–`opt8`)
+# Astraea Performance Optimization Log & Next Steps (`opt1`–`opt8` → `opt9+`)
 
 **Branch:** `astraea`  
 **Last updated:** 2026-12-13  
-**Related log:** `Notes/thesis_work_log.md` (Entry 024), `Notes/lambda_superposition_plan.md`
+**Related log:** `Notes/thesis_work_log.md` (Entries 024–025), `Notes/lambda_superposition_plan.md`
 
 ---
 
@@ -24,25 +24,30 @@
 | `astraea_lsup_cr` (baseline) | 161 | 139 (100%) | 22 | 0 | — | 565.5 s (1.00×) | 422.1 s (1.00×) |
 | `astraea_opt3` | 173 | 147 (100%) | 26 | 0 | +12 / −0 ($p = 0.000488$) | 526.6 s (1.07×) | — |
 | `astraea_opt4` | 173 | 147 (100%) | 26 | 0 | +12 / −0 ($p = 0.000488$) | 259.2 s (2.18×) | 128.1 s (3.31×) |
-| **`astraea_opt5`** | **174** | **149 (100%)** | **25** | **0** | **+13 / −0 ($p = 0.000244$)** | **241.9 s (2.34×)** | **98.7 s (4.28×)** |
+| `astraea_opt5` | 174 | 149 (100%) | 25 | 0 | +13 / −0 ($p = 0.000244$) | 241.9 s (2.34×) | 98.7 s (4.28×) |
+| `astraea_opt6` (`51dddd5`) | 176 | 150 (100%) | 26 | 0 | +15 / −0 ($p = 6.10 \times 10^{-5}$) | 215.4 s (2.63×) | 73.7 s (5.73×) |
+| `astraea_opt7` (`bcb3f77e`) | 178 | 152 (100%) | 26 | 0 | +17 / −0 ($p = 1.53 \times 10^{-5}$) | 193.3 s (2.93×) | 60.6 s (6.96×) |
+| **`astraea_opt8`** (`6109e3b3`) | **179** | **153 (100%)** | **26** | **0** | **+18 / −0 ($p = 7.63 \times 10^{-6}$)** | **188.0 s (3.01×)** | **58.1 s (7.26×)** |
 
-- **`opt5` strict dominance vs `astraea_lsup_cr` (+13 / −0):**
-  `CSR133^1`, `SEV381^5`, `NUM417^1`, `NUM637^1`, `SYO068^4.020`, `PHI004^4`, `SYO515^1`, `CSR131^2`, `SWV436^3`, `SYO467^3`, `SEU761^1`, `SEU713^1`, `SEU796^1`.
-- **`opt5` vs `opt3` (+2 / −1, 1.30× common wall / 1.64× hard):**
-  Gained `NUM417^1` (1.02 s), `SYO515^1` (10.23 s); lost `SYO473^4` (CSA, see §5.2).
-- **`opt5` vs `opt4` (+3 / −2):**
-  Recovered `SEU713^1`, `SEU761^1`, `SEU796^1` (and sped up `SEU575^1` 55.8 s → 33.7 s); lost borderline `SYN052^7` (THM) and `SYO473^4` (CSA).
+- **`opt8` strict dominance vs `astraea_lsup_cr` (+18 / −0, $p = 7.63 \times 10^{-6}$):**
+  `AGT029^1`, `CSR131^2`, `CSR133^1`, `ITP104^1`, `NUM417^1`, `NUM637^1`, `PHI004^4`, `SEU713^1`, `SEU761^1`, `SEU796^1`, `SEV381^5`, `SWV431^2`, `SWV436^3`, `SYN052^7`, `SYO068^4.020`, `SYO467^3`, `SYO473^4`, `SYO515^1`.
+- **`opt8` vs `opt3` (+6 / −0, exact McNemar $p = 0.03125$, 1.68× common / 2.29× hard $\ge 5$ s):**
+  Gained `AGT029^1` (10.23 s), `ITP104^1` (22.59 s), `NUM417^1` (0.95 s), `SWV431^2` (40.14 s), `SYN052^7` (9.89 s), `SYO515^1` (9.73 s); 0 lost.
+- **Stepwise paired progressions on `allegro` (0 lost at every step!):**
+  - `opt6` vs `opt5`: **+2 / −0** (`AGT029^1` 11.94 s, `SYO473^4` 21.22 s), $p = 0.50$, 1.05× common / 1.09× hard.
+  - `opt7` vs `opt6`: **+2 / −0** (`ITP104^1` 23.52 s, `SYN052^7` 10.36 s), $p = 0.50$, 1.13× common / 1.19× hard.
+  - `opt8` vs `opt7`: **+1 / −0** (`SWV431^2` 40.14 s), $p = 1.0$, 1.03× common / 1.03× hard (max slowdown across all 178 common problems: +0.18 s).
 
 ### 10 s `tptp_thf0_dev` (300 problems, paired) & 10 s `tptp_thf_csa_sat` (469 traps)
 
 - **10 s Dev:** `astraea_lsup_cr` **133** → `opt1`/`opt2` **141** (+8/−0, $p = 0.00781$) → `opt3` **143–144** (+11/−0, $p = 0.00195$).
 - **10 s Ablation (`opt3_ablation_10s`):** stock **144**, `--no-csr` **143** (−`SYO515^1`), `--no-delayed-unification` **142** (−`NUM637^1`, −`SYO852^1`).
-- **10 s CSA/SAT (469 traps):** `opt3` **0 wrong**, `opt4` **0 wrong**, `opt5` **0 wrong** (216 GaveUp, 253 Timeout).
-- **Local verification:** `mix compile --warnings-as-errors` (0 warnings), `mix test --exclude slow` (**414 passed**: 24 properties, 390 tests).
+- **10 s CSA/SAT (469 traps):** `opt3`–`opt8` all **0 / 469 wrong** and **0 crashes** (`opt8`: 219 GaveUp, 250 Timeout).
+- **Local verification (`opt8`):** `mix compile --warnings-as-errors` (0 Rust/Elixir warnings), `mix test --exclude slow` (**421 passed**: 25 properties, 396 tests, in 7.4–8.2 s).
 
 ---
 
-## 3. Summary of Completed Optimizations (`opt1`–`opt5`)
+## 3. Summary of Completed Optimizations (`opt1`–`opt8`)
 
 ### Arena, Terms & ProofChecker
 - `astraea/lib/astraea/arena.ex`:
@@ -95,51 +100,38 @@
   export CARGO_HOME="/tmp/marcni-build/cargo"
   MIX_ENV=prod mix release --overwrite
   ```
-- **Installed releases in `~/bench/tools/`:** `astraea_lsup`, `astraea_lsup_cr` (baseline wrapper passing `--constraint-resolution`), `astraea_opt`, `astraea_opt2`, `astraea_opt3`, `astraea_opt4`, `astraea_opt5`.
+- **Installed releases in `~/bench/tools/`:** `astraea_lsup`, `astraea_lsup_cr` (baseline wrapper passing `--constraint-resolution`), `astraea_opt`, `astraea_opt2`, `astraea_opt3`, `astraea_opt4`, `astraea_opt5`, `astraea_opt6`, `astraea_opt7`, `astraea_opt8`.
 - **Proven SLURM `flame_bench` parameters (24 pinned physical cores, zero resource pending):**
   - `--partition small --constraint E5-2660v3 --nodes 3 --slots 8 --mem-per-slot 2G`
-  - 60 s Dev: `--timeout 60 --grace 10 --repeats 1 --walltime 01:00:00 --no-outputs` (see `~/bench/results/opt5_ab_60s/meta.json` for exact invocation).
-  - 10 s CSA/SAT: `--timeout 10 --walltime 00:30:00 --no-outputs` (see `~/bench/results/opt5_csa_10s/meta.json`).
-- **Existing results in `~/bench/results/`:** `opt_ab_10s`, `opt2_ab_10s`, `opt3_ab_10s`, `opt3_ab_60s`, `opt3_csa_10s`, `opt3_ablation_10s`, `opt4_ab_60s`, `opt4_csa_10s`, `opt5_ab_60s`, `opt5_csa_10s`.
+  - 60 s Dev: `--timeout 60 --grace 10 --repeats 1 --walltime 01:00:00 --no-outputs` (see `~/bench/results/opt8b_ab_60s/meta.json` for exact invocation).
+  - 10 s CSA/SAT: `--timeout 10 --walltime 00:30:00 --no-outputs` (see `~/bench/results/opt8b_csa_10s/meta.json`).
+- **Existing results in `~/bench/results/`:** `opt_ab_10s`, `opt2_ab_10s`, `opt3_ab_10s`, `opt3_ab_60s`, `opt3_csa_10s`, `opt3_ablation_10s`, `opt4_ab_60s`, `opt4_csa_10s`, `opt5_ab_60s`, `opt5_csa_10s`, `opt6_ab_60s`, `opt6_csa_10s`, `opt7b_ab_60s`, `opt7b_csa_10s`, `opt8_ab_60s`, `opt8_csa_10s`, `opt8b_ab_60s`, `opt8b_csa_10s`.
 
 ---
 
-## 5. Next Steps (`opt6` → `opt7` → `opt8`)
+## 5. Completed `opt6`–`opt8` & Next Steps (`opt9+`)
 
-### Remaining Unsolved Dev Breakdown at 60 s (124 unsolved by both `opt3` & `opt4`)
-- **Theorems / CAX:** `ITP` **26** (24 THM + 2 CAX), `SEU` **12**, `SEV` **11**, `NUM` **11**, `GRA` **6**, `SYO` **8** (6 timeout, 1 GaveUp `SYO533^1`, 1 CAX), `ALG` **3**, `LCL` **3**, others **9**.
-- **CSA / SAT:** **34** (`SYO` 8, `GRA` 6, `SEV` 5 GaveUp, `LCL` 4, `PUZ` 3, `SYN` 3, others 5).
+### Completed in `opt6` (`51dddd5` → **176 / 300**)
+- **Bounded `DiscriminationTree.retrieve/5` (`@retrieve_budget 512`):** eliminates the 7–8 s exponential `@tag_eq` hang on `ITP104^1` / `ITP250^1` via 100% sound & complete linear subtree fallback (`collect_all_seqs/2`). Companion `@match_eq_flip_depth 8` and redundant-flip guard in `Arena.do_match_pattern/5`.
+- **O(1) 5-bit saturating `loose_depth` flags in `Arena` (`flags` bits 3..7, 0..31):** O(1) `has_loose_bvar?`, `occurs_bvar?`, `shift`, `subst_bvar`, `Demodulator.redex_positions`, and `Terms.rename_loose!` for depth `< 30` (eliminated 9.2% `check_loose_bvar` on `NUM642^4`).
+- **60 s schedule rebalance (`schedule.ex`):** Phase 1 `:tight_neg_select` 0.35 (`:eval_reflection` & `:induction` 0.20); Phase 2 `:complete_saturation` 1.05, `:goal_standard` 1.55, `:broad_breadth` 1.15, `:fluid` 0.40 (total `5.65`).
 
-### `opt6` — Immediate High-ROI Fixes (Target: **176–180+ / 300**)
+### Completed in `opt7` (`bcb3f77e` → **178 / 300**)
+- **Worker-private Rustler `ResourceArc<Mutex<NativeArena>>` (`native/astraea_native/src/arena.rs`, 0 new Cargo deps):** contiguous `Vec<ArenaNode>`, `FxHashMap`, array-indexed `norm_memo` & lazy `kbo_meta`. Uploaded once via `Arena.to_native/1` at `Prover.prove_clauses/3` entry and exported back to pure-Elixir `%Arena{}` via `Arena.to_elixir/1` before `ProofChecker.verify_refutation/2` (`proof_checker.ex` untouched).
+- **100% iterative explicit heap-stack traversals** across all deep-term NIFs (eliminating BEAM ~1 MB thread-stack overflows on depth-12,335 chains like `NUM417^1`; verified by depth-15,000 chain test and 150-run StreamData differential property tests in `test/astraea/native_arena_test.exs`), plus `consume_timeslice(env, 1)` on coarse-grained NIFs.
+- Local throughput lifted 1.32×–1.98× (`SEU681^1` 386→766 iters, `SEV011^5` 161→318 iters in 1.5 s).
 
-1. **Fix the 7–8 s exponential `@tag_eq` hang in `DiscriminationTree.retrieve/4` (`astraea/lib/astraea/engine/discrimination_tree.ex:136-168`):**
-   - **Evidence:** On a 1 s timeout, `ITP104^1` ran for **7.36 s** with **92.6%** of samples stuck in `DiscriminationTree.retrieve/4` (`line 156 -> line 141 -> line 156 -> line 141 ...`). On a 0.4 s timeout, `ITP250^1` hung for **7.92 s** at iteration 55 with the exact same stacktrace; `ITP016^4` (881 ms) and `ITP016^5` (700 ms) also overshot.
-   - **Root cause:** Nested `@tag_eq` terms matching patterns with `{:var, ty}` under `@tag_eq` branch $2^d$–$4^d$ times, emitting millions of duplicate `seq`s before `Enum.dedup()`.
-   - **Fix (100% sound & complete):** Thread a visit `budget` (e.g., `256` or `512`) through `retrieve/5`; when `budget == 0`, call `collect_all_seqs(node, acc)` to collect all `seqs` in the current trie subtree linearly in $O(|\text{subtree}|)$ without further stack branching. Because `DiscriminationTree` is strictly a prefilter verified by `Arena.match_pattern/4`, returning a subtree superset can never miss a match and caps every lookup to `< 0.05 ms`.
-   - **Companion check:** Inspect `Arena.do_match_pattern/4` (`astraea/lib/astraea/arena.ex:1085-1095`) for the same $O(2^d)$ nested `@tag_eq` backtracking on failing matches; skip redundant flips when `lp == rp` or `lt == rt`, and memoize failed `(pat_id, target_id, subst)` or bound nested flips safely.
+### Completed in `opt8` (`6109e3b3` → **179 / 300**)
+- **Lazy resolvents & paramodulants (`lazy_resolvents: true, lazy_min_lits: 5`):** defers materialization of guardless $\ge 5$-literal resolvents and paramodulants until popped from `PassiveQueue`, keeping $\le 4$-literal clauses eager (preserving immediate unit simplification, demodulation, and `try_immediate_eq_resolution`), disabled under `avatar: true` (so unguarded multi-literal clauses split eagerly via AVATAR) and disabled on `:complete_saturation` (where saturation must pop all passive clauses anyway).
+- **Deferred enqueue-time forward subsumption (`enqueue_subsumption: false`):** skips redundant batch `FVIndex.subsumers_batch` + `subsumed_by_any?` on the ~97% of passive clauses that are never popped, relying on `process_given`'s pop-time `forward_subsumed?` (with `{prev_slot, prev_taken}` restoration).
+- **Adaptive flex-head unification cutoff throttling (`unify_cutoff_throttle: 96`):** throttles remaining unification calls within a single pathological iteration once it reaches 96 cutoffs without perturbing normal iterations.
+- Local speedups vs `opt7`: `SEU760^1` 2.89×, `SEU713^1` 2.70×, `SYN052^7` 2.04×, `SEU742^2` 1.88×, `SEU761^1` 1.51×, `SEV011^5` +116% active / `SEU681^1` +67% active in 1.5 s.
 
-2. **Rebalance the two borderline slices in `Astraea.Schedule` (`astraea/lib/astraea/schedule.ex:54-74`):**
-   - **Evidence:** `opt5` recovered all 3 `SEU` proofs (`SEU713^1`, `SEU761^1`, `SEU796^1`) and reached 174/300, losing only two borderline cases vs `opt4`:
-     - `SYO473^4` (CSA): early Phase 1 slices saturated quickly in `opt4`, so `:complete_saturation` actually needed ~9–10 s (missed at `0.7` = 7.3 s).
-     - `SYN052^7` (THM): sits right at the ~2.6 s edge of `:tight_neg_select` (`0.25`).
-   - **Fix:** Give per-strategy Phase 1 shares summing to the same `1.50` (`inline_prim_subst: 0.25`, `eval_reflection: 0.20`, `broad_deep_unify: 0.25`, `tight_neg_select: 0.35`, `wide_sine_weight: 0.25`, `induction: 0.20`) and Phase 2 `[{:complete_saturation, 1.05}, {:goal_standard, 1.55}, {:broad_breadth, 1.15}, {:fluid, 0.40}]` (total `5.65 <= 58.6 s`), locking in **176+ / 300 (+15+ / −0 vs baseline, +3+ / −0 vs `opt3`)**.
+### Remaining Unsolved Dev Breakdown at 60 s (121 unsolved by `opt8`)
+- **Theorems / CAX (87):** `ITP` **25**, `SEU` **12**, `NUM` **11**, `SEV` **11**, `SYO` **8**, `GRA` **6**, `ALG` **3**, `LCL` **3**, `SWV` **1**, others **7**.
+- **CSA / SAT (34):** `SYO` 9, `GRA` 6, `LCL` 5, `SEV` 5, `PUZ` 3, `SYN` 3, others 3.
 
-3. **Quick check on `Terms.rename_loose!/4` (`NUM642^4`):**
-   - After `opt5`, `NUM642^4` still spent `9.2%` inclusive in `Arena.check_loose_bvar/4` called from `Terms.rename_loose!/4` (2.9% self). Sharing a single `max_loose_bvar` memo across `rename_loose!/4` removes that remaining chunk cleanly.
-
-### `opt7` — Rustler `ResourceArc<NativeArena>` (Target: **3×–8× Throughput Leap**)
-
-- **Why:** Post-`opt5` profiles on `SEU681^1`, `ITP048^1`, `NUM642^4`, and `SEV011^5` show **~45–55% of total CPU** is now BEAM HAMT map overhead inside `Arena` (`get_node`, `node_kbo_meta`, `intern_node`, `beta_eta_norm`, `subst_fvar`, `subst_bvar`, `check_loose_bvar`) plus ~15–20% in `Unify` (which itself spends ~75% in those same `Arena` calls). Pure Elixir is near its ~300 it/s ceiling.
-- **Clean Architecture (zero risk to LCF soundness):**
-  - Only 5 call sites outside `arena.ex` touch `arena.nodes`/`arena.types` directly (`prover.ex:1272,5679`, `normalization.ex:316`, `evaluator.ex:532`, `cli.ex:392`, `csr.ex:223,255,307`) — convert those to `Arena` helpers first.
-  - Keep `Arena.new()` pure Elixir so `TptpLower`, `Clausifier`, ETS cache, `ProofChecker`, `Tstp`, and unit tests stay unchanged.
-  - At `Prover.prove_clauses/3` entry, call `Arena.to_native(arena)` to upload the initial nodes once (~0.5 ms) into a worker-private `ResourceArc<Mutex<NativeArena>>` (`Vec<RawNode>`, `FxHashMap<RawNode, u32>`, `Vec<u32>` `norm_memo`, `Vec<i16>` `max_loose_bvar` computed in O(1) at intern time, `Vec<Option<KboMeta>>`).
-  - Implement coarse-grained NIFs on `NativeArena`: `beta_eta_norm`, `subst_fvar`, `match_pattern`, `kbo_compare`, `term_weight_and_vars`, `clause_fv`, `subsumes`, `redex_positions`, `fingerprint`, and (phase 2 of `opt7`) native `Unify` (`fo_unify` + Huet search).
-  - Before `ProofChecker.verify_refutation/2` and `finish/2`, call `Arena.to_elixir(state.arena)` (< 5 ms once on proof) so the **untouched pure-Elixir `ProofChecker`** certifies 100% pure-Elixir `%Arena{}` data.
-  - Differential-test every native `Arena` op against pure-Elixir `Arena` with StreamData.
-
-### `opt8` — Search Architecture & Premise Selection (for remaining `ITP`/`SEU`/`SEV`/`NUM` timeouts)
-
-1. **Lazy Resolvents (deferred clause materialization):** `SEU681^1` has a **58:1 passive-to-active ratio** (16,163 passive clauses for 276 active, 333k arena nodes in 2 s); 98% of generated clauses are never popped. Queue lightweight inference recipes (`{rule, parent1, parent2, subst, est_weight}`) and only materialize substituted terms + kernel steps when popped from `PassiveQueue`.
-2. **Tame flex-head unification cutoffs (`SEV011^5`):** `SEV011^5` hit 20,970 cutoffs in 165 iterations (127/iter, 357k nodes in 1.5 s). Investigate adaptive `unify_depth` / partner throttling or interleaved unifier streams (WP5 of `Notes/lambda_superposition_plan.md`).
-3. **Multi-window SInE & re-evaluating `ClauseModel`/`PremiseModel`:** Re-test System-One guidance models once `opt6` + `opt7` lift throughput by 3×–8×.
+### Next Opportunities (`opt9+`)
+1. **Native Rustler `Unify` (Huet pre-unification) & `Subsumption` hot loop:** Move Huet pre-unification search (`Calculus.Unify`) directly onto `NativeArena` inside Rust to eliminate per-step BEAM↔NIF boundary crossings on heavy flex-head problems (`SEV011^5`, `NUM642^4`, `ITP048^1`).
+2. **Multi-window SInE & re-evaluating `ClauseModel`/`PremiseModel`:** Many remaining unsolved `ITP`/`CSR`/`SEU`/`NUM` theorems have 200–28,960 axioms (`ITP016^4` 28,960, `ITP023^5` 17,623, `ITP016^5` 12,177, `CSR151^3` 3,578, `ITP003^5` 1,475); re-evaluate System-One `PremiseModel`/`ClauseModel` and multi-window SInE now that search throughput is 3×–7× faster than baseline.
+3. **Calculus completeness gaps on remaining `SYO`/`SEV`/`GRA` problems:** Quantified Boolean-argument hoisting (`SYO016^1`), deeper primitive substitution / choice / Boolean case analysis, and faster finite-model / saturation engines for the 34 remaining CSA/SAT problems.

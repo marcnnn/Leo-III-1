@@ -748,3 +748,39 @@ Five consecutive, strictly sound optimization rounds (`opt1`–`opt5`, details a
   2. **Two borderline schedule slices in `opt5`:** `SYO473^4` (CSA, needs ~9–10 s in `:complete_saturation`, missed under `0.7` = 7.3 s) and `SYN052^7` (THM, right at the ~2.6 s edge of `:tight_neg_select`). Rebalancing (`:tight_neg_select` 0.35, `:complete_saturation` 1.05) targets **176+ / 300**.
   3. **Remaining CPU ceiling (~50% `Arena` HAMT + `Unify`):** next order-of-magnitude speedup is a worker-private Rustler `ResourceArc<Mutex<NativeArena>>` exporting back to pure-Elixir `%Arena{}` for `ProofChecker` certification.
 
+## Entry 025: Bounded Discrimination-Tree Retrieval, Rustler `NativeArena`, Lazy Resolvents & Deferred Enqueue Subsumption (`opt6`–`opt8`) (2026-12-13)
+
+Three further strictly sound optimization rounds (`opt6`–`opt8`, commits `51dddd5`, `bcb3f77e`, `6109e3b3`; full details in `Notes/performance_optimization_plan.md`) lifting 60 s Dev performance monotonically from **174 → 179 / 300** with **zero losses** at every step, **100% pure-Elixir LCF kernel verification** (`Astraea.ProofChecker` untouched), **0 wrong** on Dev and on all 469 CSA/SAT traps, and `tptp_thf0_holdout.txt` untouched.
+
+* **What was implemented:**
+  * **`opt6` (`51dddd5`):**
+    * Bounded `DiscriminationTree.retrieve/5` (`@retrieve_budget 512`) with sound & complete linear subtree fallback (`collect_all_seqs/2`), eliminating the 7–8 s exponential `@tag_eq` hang on `ITP104^1` / `ITP250^1`; companion `@match_eq_flip_depth 8` and redundant-flip guard in `Arena.do_match_pattern/5`.
+    * Packed 5-bit saturating `loose_depth` (`0..31`) into bits 3..7 of `Arena`'s existing 8-bit node `flags` field, making `has_loose_bvar?`, `occurs_bvar?`, `shift`, `subst_bvar`, `Demodulator.redex_positions`, and `Terms.rename_loose!` O(1) for depth `< 30` (eliminating `check_loose_bvar`'s 9.2% cost on `NUM642^4`).
+    * Rebalanced 60 s single-core schedule (`:tight_neg_select` 0.35, `:complete_saturation` 1.05, `:goal_standard` 1.55, `:broad_breadth` 1.15, `:fluid` 0.40; sum `5.65`).
+  * **`opt7` (`bcb3f77e`):**
+    * Worker-private Rustler `ResourceArc<Mutex<NativeArena>>` (`astraea/native/astraea_native/src/arena.rs`, 0 new Cargo deps) with contiguous `Vec<ArenaNode>`, `FxHashMap`, array-indexed `norm_memo` & lazy `kbo_meta`. Uploaded once via `Arena.to_native/1` on `Prover.prove_clauses/3` entry and exported back to pure-Elixir `%Arena{}` via `Arena.to_elixir/1` before `ProofChecker.verify_refutation/2` and `External.write_clause_problem/4`.
+    * Rewrote **all** deep-term NIF traversals to explicit heap `Vec` stacks (preventing BEAM ~1 MB thread-stack overflows on depth-12,335 chains like `NUM417^1`) with `consume_timeslice(env, 1)` for scheduler fairness; verified by 150-run StreamData differential property tests and a depth-15,000 chain regression test (`test/astraea/native_arena_test.exs`).
+    * Local 1.5 s throughput lifted 1.32×–1.98× (`SEU681^1` 386→766 iters, `SEV011^5` 161→318 iters, `NUM642^4` 250→391 iters, `ITP048^1` 903→1190 iters).
+  * **`opt8` (`6109e3b3`):**
+    * **Lazy resolvents & paramodulants (`lazy_resolvents: true, lazy_min_lits: 5`):** defers materialization of guardless ≥5-literal clauses until popped from `PassiveQueue`. Keeping ≤4-literal clauses eager avoids hiding unit-simplifiable clauses (`SEU742^2`), disabling under `avatar: true` preserves eager AVATAR splitting (`SYN052^7`, `SEU760^1`), and disabling on `:complete_saturation` avoids overhead when saturation must pop all passive clauses (`SYO473^4`).
+    * **Deferred enqueue-time forward subsumption (`enqueue_subsumption: false`):** removes redundant batch `FVIndex` subsumption checks on the ~97% of passive clauses never popped, relying on `process_given`'s pop-time `forward_subsumed?` with `{prev_slot, prev_taken}` restoration.
+    * **Adaptive flex-head cutoff throttling (`unify_cutoff_throttle: 96`):** throttles remaining unification calls in single pathological iterations (`SEV011^5`) without perturbing normal iterations.
+    * Local speedups vs `opt7`: `SEU760^1` 2.89×, `SEU713^1` 2.70×, `SYN052^7` 2.04×, `SEU742^2` 1.88×, `SEU761^1` 1.51×, `SEV011^5` +116% active / `SEU681^1` +67% active in 1.5 s.
+* **Local verification:** `mix compile --warnings-as-errors` (0 Rust & Elixir warnings), `mix test --exclude slow`: **421 passed** (25 properties, 396 tests, in 7.4–8.2 s).
+* **Benchmarks on `allegro` (`small`, 3 nodes × 8 pinned `E5-2660v3` cores, 1 core/problem, 100% `proof == True` on all THM, 0 wrong, 0 crashes):**
+
+  | Build (`~/bench/results/`) | Solved | THM | CSA/SAT | Wrong | vs Baseline (`lsup_cr`) | vs Prev Step (paired) | Common Wall vs Baseline | Hard (≥ 5 s) Wall vs Baseline |
+  |---|---:|---:|---:|---:|---|---|---:|---:|
+  | `astraea_lsup_cr` (`opt3_ab_60s`) | 161 | 139 | 22 | 0 | — | — | 565.5 s (1.00×) | 422.1 s (1.00×) |
+  | `astraea_opt3` (`opt3_ab_60s`) | 173 | 147 | 26 | 0 | +12 / −0 (p = 0.000488) | — | 526.6 s (1.07×) | — |
+  | `astraea_opt5` (`opt5_ab_60s`) | 174 | 149 | 25 | 0 | +13 / −0 (p = 0.000244) | — | 241.9 s (2.34×) | 98.7 s (4.28×) |
+  | `astraea_opt6` (`opt6_ab_60s`) | 176 | 150 | 26 | 0 | +15 / −0 (p = 6.10e-5) | +2 / −0 (p = 0.50) | 215.4 s (2.63×) | 73.7 s (5.73×) |
+  | `astraea_opt7` (`opt7b_ab_60s`) | 178 | 152 | 26 | 0 | +17 / −0 (p = 1.53e-5) | +2 / −0 (p = 0.50) | 193.3 s (2.93×) | 60.6 s (6.96×) |
+  | **`astraea_opt8`** (`opt8b_ab_60s`) | **179** | **153** | **26** | **0** | **+18 / −0 (p = 7.63e-6)** | **+1 / −0 (p = 1.0)** | **188.0 s (3.01×)** | **58.1 s (7.26×)** |
+
+  * `opt8` vs `opt3`: **+6 / −0** (`AGT029^1`, `ITP104^1`, `NUM417^1`, `SWV431^2`, `SYN052^7`, `SYO515^1`), **exact McNemar p = 0.03125**, 1.68× common / 2.29× hard ≥ 5 s.
+  * `opt8` vs `astraea_lsup_cr` (+18 / −0, exact McNemar p = 7.63 × 10⁻⁶): adds `AGT029^1`, `ITP104^1`, `SWV431^2`, `SYN052^7`, `SYO473^4` on top of `opt5`'s +13 / −0.
+  * **10 s `tptp_thf_csa_sat` (469 traps):** `opt6`, `opt7`, `opt8` all **0 / 469 wrong** and **0 crashes** (`opt8`: 219 GaveUp, 250 Timeout).
+* **Next:** Native Rustler Huet pre-unification (`Unify`) on `NativeArena`, multi-window SInE / re-evaluating `PremiseModel` + `ClauseModel` at the new 3×–7× throughput level, and addressing calculus gaps on the remaining 87 THM/CAX + 34 CSA/SAT Dev problems.
+
+
