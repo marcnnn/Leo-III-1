@@ -21,6 +21,10 @@ changed, the measured effect and the commit. Benchmark claims follow
   matches the axiom-robustness curve (`b0e0d30c`). On 20 held-out problems, 3 seeds,
   E-core labels: core + 20 B0 with names 11-12, PremiseModel 8-9, MePo 9, SInE 7;
   core + 32 B0 11-12, PremiseModel 12, MePo 12. Not significant at this size.
+- `Astraea.Relevance.Baselines` (SInE layer rank, MePo replay) and
+  `Astraea.Relevance.BiEncoder` (the B0 model, training and scoring) moved out of
+  `scripts/astraea_relevance_train.exs` so the bootstrap scripts share them; the
+  report reproduces within the seed ranges.
 
 ### Documentation
 - `Notes/neural_relevance_design.md`: encoder, state query, training targets, in-loop
