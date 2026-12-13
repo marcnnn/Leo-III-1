@@ -784,3 +784,38 @@ Three further strictly sound optimization rounds (`opt6`–`opt8`, commits `51dd
 * **Next:** Native Rustler Huet pre-unification (`Unify`) on `NativeArena`, multi-window SInE / re-evaluating `PremiseModel` + `ClauseModel` at the new 3×–7× throughput level, and addressing calculus gaps on the remaining 87 THM/CAX + 34 CSA/SAT Dev problems.
 
 
+
+### Entry 026 — `opt9`–`opt11`: Native Huet Unification, Soundness/Completeness Fixes in AVATAR & Clausifier, and World-Class Single-Core Parity (`199/300` Dev, `217/400` CASC-J13)
+* **Date:** 2026-12-13
+* **Commits:** `31e81490` (`opt9`), `c42517dc` (`opt10`), `563b7544` (`opt11`) on branch `astraea`.
+* **Goal:** Close the gap to CASC-J13 world-class THF provers (Vampire 5.1.0 and E-HO 3.5.1) while keeping `Astraea.ProofChecker` completely untouched (100% LCF verification, 0 false proofs, 0 false models).
+* **Changes implemented:**
+  * **`opt9` (`31e81490`):**
+    * Native Rustler Huet pre-unification (`astraea/native/astraea_native/src/unify.rs`: `nif_arena_unify` & `nif_arena_unify_with_constraints`, fused FO fast path, 100% iterative, 0 new Cargo deps), lifting `NUM642^4` 2.1× (390→821 iters) and `SWV431^2` 1.18×; fixed `Arena.sync_meta` type/symbol gap bug and `Unify.rigid_bvar_escape?` `@tag_bvar` bug.
+    * Large-theory (`axiom_count > 60`) true Hoder–Voronkov `Astraea.Sine` burst slices in `Schedule`, plus tail-recursive `each_inference` and `any_parent_in_map?/2` in `Prover`.
+  * **`opt10` (`c42517dc`):**
+    * Fixed a pre-existing 1-UIP conflict-analysis bug in `CdclSat.analyze_conflict/2` (previously computed `backtrack_level` before resolution and left the asserting literal unsorted, causing false `:unsat` / `:avatar_unchecked` on satisfiable AVATAR SAT states).
+    * Replaced Davis–Putnam-first in `Avatar.resolve_propositional_unsat/2` with a proof-producing 1-UIP CDCL propositional refuter (emitting pure `:resolve` kernel steps, certifying PHP(5,4) in milliseconds) and added AVATAR complementary unit exclusion.
+    * Added **cross-component AVATAR reduction** (`locked_reduced` in `Prover` & `Demodulator`): enables unit simplification, CSR, forward/backward subsumption, and demodulation across active AVATAR components in the current SAT model, locking reduced originals under `extra_guards` and restoring them on SAT model flips.
+    * Added **miniscoped Plaisted–Greenbaum Tseitin renaming** in `Clausifier` (parameterizing `def_<hash>` only by variables shared with sibling disjunction branches `ctx_vars`, universally closing local variables in the content hash), turning `SYO069^4`'s 6-ary `def_` into a 0-ary `$o` AVATAR splitting atom.
+    * Added **eager in-place Destructive Equality Resolution (DER)** in `Prover` (`:subst` + `:refl` + `:resolve`), **binary curried & functional Hilbert choice synthesis** (`Choice`, proving `SYO533^1` in 7 ms and `LCL728^5` in 1 ms), **Skolem-free `$o > T` Boolean-domain extensionality** (`SYO505^1` in 15 ms), and **Rustler-memoized conjecture-relative symbol weight** (`nif_arena_set_conj_syms` / `nif_arena_clause_conj_weight`, `conj_weight: 4`).
+  * **`opt11` (`563b7544`):**
+    * **Cycle-free `Clausifier.extract_definitions`:** iterative leaf peeling removes mutual-recursion cycles (`A <-> B`, e.g., `ord_less_nat <-> ord_less_eq_nat` in Sledgehammer ITP problems) instead of 6-level cyclic unfolding.
+    * **Top-level conjecture implication peeling (`peel_conjecture_implications`):** peels `H1 => ... => Hn => G` into `:hypothesis` axioms (preprocessed with `bridge_def_map`) + actual conjecture `G` when true `SInE` (`:sine != nil`) is active, enabling SInE/`conj_weight`/`:goal` on Megalodon/SEU problems without regressing legacy `sine_limit` strategies (`SEU760^1`, `SEU761^1`).
+    * **Configurable `max_unfolded_size` + beta-small definition promotion:** keeps huge object definitions (`nat`, `plus`) opaque while promoting beta-small definitions (`n_is = e_is @ nat` → `^X, Y: X = Y`).
+    * **Goal-directed large-theory SInE/AVATAR schedules (`:sine_goal_med`, `:sine_goal_av`)** and upgraded short-timeout / multi-core (`cores >= 2`) strategy selection in `Schedule`.
+    * **Bounded `Tstp.origins/3` (`tstp.ex`):** filters candidate clauses by leaf literal count and atom tree size with early stop and a 2 s cap, eliminating a 28-MB / >68 s proof-rendering hang on `NUM668^4` (down to 79 ms, 860× faster).
+* **Local verification:** `mix compile --warnings-as-errors` (0 Rust & Elixir warnings), `mix test --exclude slow`: **431 passed** (25 properties, 406 tests, in 7.6 s).
+* **Benchmarks on `allegro` (`small`, 3 nodes × 8 pinned `E5-2660v3` cores, 1 core/problem, 100% `proof == True` on all THM, 0 wrong, 0 errors):**
+
+  | Build (`~/bench/results/`) | Solved | THM (LCF) | CSA/SAT | Wrong | vs Prev Step (paired) | vs `opt3` (`173`) | vs Baseline (`161`) |
+  |---|---:|---:|---:|---:|---|---|---|
+  | `astraea_opt8` (`opt8b_ab_60s`) | 179 | 153 | 26 | 0 | +1 / −0 (p = 1.0) | +6 / −0 (p = 0.0313) | +18 / −0 (p = 7.63e-6) |
+  | `astraea_opt9` (`opt9_ab_60s`) | 183 | 157 | 26 | 0 | +6 / −2 (p = 0.289) | +11 / −1 (p = 0.00635) | +23 / −1 (p = 2.98e-6) |
+  | `astraea_opt10` (`opt10_ab_60s`) | 189 | 163 | 26 | 0 | +8 / −2 (p = 0.109) | +16 / −0 (p = 3.05e-5) | +28 / −0 (p = 7.45e-9) |
+  | **`astraea_opt11`** (`opt11b_ab_60s`) | **199** | **173** | **26** | **0** | **+10 / −0 (p = 0.00195)** | **+26 / −0 (p = 2.98e-8)** | **+38 / −0 (p = 7.28e-12)** |
+
+  * `opt11` gains vs `opt10` (+10 / −0, zero losses): `ITP054^1` (10.35 s), `ITP149^1` (10.57 s), `ITP246^3` (14.22 s), `NUM642^4` (3.88 s), `NUM668^4` (3.52 s), `SEU681^1` (6.63 s), `SEU705^1` (7.16 s), `SEU734^1` (5.45 s), `SEU763^1` (1.21 s), `SYO069^4.002` (14.37 s).
+  * **10 s `tptp_thf_csa_sat` (469 traps):** `opt9`, `opt10`, `opt11` all **0 / 469 wrong**, **0 errors**.
+  * **Head-to-head on `tptp_thf0_dev` vs CASC-J13 world class (wp3 `armix` runs):** on 1 core (stock, 100% LCF-verified), `astraea_opt11` (**199/300** = 173 THM + 26 CSA/SAT) beats **E-HO 3.5.1 1c** (172 THM, 172 total), ties **Vampire 5.1.0 1c** on THM (173 vs 173) while beating it by +26 on total, and beats both **Vampire 5.1.0 4c** (183 total) and **E-HO 3.5.1 4c** (182 total) on total problems solved.
+  * **60 s `casc_j13_manifest` (400 CASC-J13 THF problems, 1c stock, `opt11_casc_60s`):** **217 / 400** (**217/217 LCF-verified**, **0 wrong**; 1 problem `SEV085^5` absent from TPTP v9.3.1) — **+70 (+47.6%)** over pre-opt `astraea_v2` stock (147/400), **+100** over Leo-III 1.8.1 stock (117/400), **+57** over official CASC-J13 multi-core Leo-III 1.8.0 (160/400), and **+36** over pre-opt `astraea_v2` + E trusted (181/400).

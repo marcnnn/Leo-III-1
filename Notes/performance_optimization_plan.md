@@ -100,12 +100,13 @@
   export CARGO_HOME="/tmp/marcni-build/cargo"
   MIX_ENV=prod mix release --overwrite
   ```
-- **Installed releases in `~/bench/tools/`:** `astraea_lsup`, `astraea_lsup_cr` (baseline wrapper passing `--constraint-resolution`), `astraea_opt`, `astraea_opt2`, `astraea_opt3`, `astraea_opt4`, `astraea_opt5`, `astraea_opt6`, `astraea_opt7`, `astraea_opt8`.
+- **Installed releases in `~/bench/tools/`:** `astraea_lsup`, `astraea_lsup_cr` (baseline wrapper passing `--constraint-resolution`), `astraea_opt`..`astraea_opt11`.
 - **Proven SLURM `flame_bench` parameters (24 pinned physical cores, zero resource pending):**
   - `--partition small --constraint E5-2660v3 --nodes 3 --slots 8 --mem-per-slot 2G`
-  - 60 s Dev: `--timeout 60 --grace 10 --repeats 1 --walltime 01:00:00 --no-outputs` (see `~/bench/results/opt8b_ab_60s/meta.json` for exact invocation).
-  - 10 s CSA/SAT: `--timeout 10 --walltime 00:30:00 --no-outputs` (see `~/bench/results/opt8b_csa_10s/meta.json`).
-- **Existing results in `~/bench/results/`:** `opt_ab_10s`, `opt2_ab_10s`, `opt3_ab_10s`, `opt3_ab_60s`, `opt3_csa_10s`, `opt3_ablation_10s`, `opt4_ab_60s`, `opt4_csa_10s`, `opt5_ab_60s`, `opt5_csa_10s`, `opt6_ab_60s`, `opt6_csa_10s`, `opt7b_ab_60s`, `opt7b_csa_10s`, `opt8_ab_60s`, `opt8_csa_10s`, `opt8b_ab_60s`, `opt8b_csa_10s`.
+  - 60 s Dev: `--timeout 60 --grace 10 --repeats 1 --walltime 01:00:00 --no-outputs` (see `~/bench/results/opt11b_ab_60s/meta.json` for exact invocation).
+  - 10 s CSA/SAT: `--timeout 10 --walltime 00:30:00 --no-outputs` (see `~/bench/results/opt11b_csa_10s/meta.json`).
+  - 60 s CASC-J13 (400 problems): `~/bench/results/opt11_casc_60s`.
+- **Existing results in `~/bench/results/`:** `opt_ab_10s`, `opt2_ab_10s`, `opt3_ab_10s`, `opt3_ab_60s`, `opt3_csa_10s`, `opt3_ablation_10s`, `opt4_ab_60s`, `opt4_csa_10s`, `opt5_ab_60s`, `opt5_csa_10s`, `opt6_ab_60s`, `opt6_csa_10s`, `opt7b_ab_60s`, `opt7b_csa_10s`, `opt8_ab_60s`, `opt8_csa_10s`, `opt8b_ab_60s`, `opt8b_csa_10s`, `opt9_ab_60s`, `opt9_csa_10s`, `opt10_ab_60s`, `opt10_csa_10s`, `opt11_ab_60s`, `opt11b_ab_60s`, `opt11b_csa_10s`, `opt11_casc_60s`.
 
 ---
 
@@ -127,11 +128,33 @@
 - **Adaptive flex-head unification cutoff throttling (`unify_cutoff_throttle: 96`):** throttles remaining unification calls within a single pathological iteration once it reaches 96 cutoffs without perturbing normal iterations.
 - Local speedups vs `opt7`: `SEU760^1` 2.89×, `SEU713^1` 2.70×, `SYN052^7` 2.04×, `SEU742^2` 1.88×, `SEU761^1` 1.51×, `SEV011^5` +116% active / `SEU681^1` +67% active in 1.5 s.
 
-### Remaining Unsolved Dev Breakdown at 60 s (121 unsolved by `opt8`)
-- **Theorems / CAX (87):** `ITP` **25**, `SEU` **12**, `NUM` **11**, `SEV` **11**, `SYO` **8**, `GRA` **6**, `ALG` **3**, `LCL` **3**, `SWV` **1**, others **7**.
-- **CSA / SAT (34):** `SYO` 9, `GRA` 6, `LCL` 5, `SEV` 5, `PUZ` 3, `SYN` 3, others 3.
+### Completed in `opt9` (`31e81490` → **183 / 300**)
+- **Native Rustler Huet pre-unification (`native/astraea_native/src/unify.rs`):** `nif_arena_unify` and `nif_arena_unify_with_constraints` directly over `NativeArena` (fused FO fast path, 100% iterative, 0 new Cargo deps), plus `Arena.sync_meta` type/symbol gap fix and `rigid_bvar_escape?` `@tag_bvar` fix.
+- **Large-theory true Hoder–Voronkov `Astraea.Sine` burst slices (`schedule.ex`):** prepended `:sine_tight_10` (`"1.0;20;2"`) and `:sine_med_15` (`"1.5;60;3"`) for `axiom_count > 60`.
+- **Prover loop micro-optimizations (`prover.ex`):** tail-recursive `each_inference` checking `past_deadline?` every 16 items and `any_parent_in_map?/2`.
 
-### Next Opportunities (`opt9+`)
-1. **Native Rustler `Unify` (Huet pre-unification) & `Subsumption` hot loop:** Move Huet pre-unification search (`Calculus.Unify`) directly onto `NativeArena` inside Rust to eliminate per-step BEAM↔NIF boundary crossings on heavy flex-head problems (`SEV011^5`, `NUM642^4`, `ITP048^1`).
-2. **Multi-window SInE & re-evaluating `ClauseModel`/`PremiseModel`:** Many remaining unsolved `ITP`/`CSR`/`SEU`/`NUM` theorems have 200–28,960 axioms (`ITP016^4` 28,960, `ITP023^5` 17,623, `ITP016^5` 12,177, `CSR151^3` 3,578, `ITP003^5` 1,475); re-evaluate System-One `PremiseModel`/`ClauseModel` and multi-window SInE now that search throughput is 3×–7× faster than baseline.
-3. **Calculus completeness gaps on remaining `SYO`/`SEV`/`GRA` problems:** Quantified Boolean-argument hoisting (`SYO016^1`), deeper primitive substitution / choice / Boolean case analysis, and faster finite-model / saturation engines for the 34 remaining CSA/SAT problems.
+### Completed in `opt10` (`c42517dc` → **189 / 300**, +10/−0 vs `opt8` $p = 0.00195$)
+- **Fixed pre-existing `CdclSat.analyze_conflict/2` 1-UIP bug (`cdcl_sat.ex`):** compute `resolve_1_uip` first, place the unique `current_level` asserting literal at index 0, and compute `backtrack_level` from `lower` (eliminating false `:unsat` / `:avatar_unchecked` on satisfiable AVATAR SAT states).
+- **Proof-producing 1-UIP CDCL propositional AVATAR refuter (`avatar.ex`):** replaces Davis-Putnam-first in `resolve_propositional_unsat/2` with 1-UIP CDCL emitting pure `:resolve` kernel steps (with Davis-Putnam fallback), plus AVATAR complementary unit exclusion.
+- **Cross-component AVATAR reduction with `locked_reduced` (`prover.ex`, `demodulator.ex`):** enables unit simplification, CSR, forward/backward subsumption, and demodulation across active AVATAR components in the current SAT model, locking reduced originals under `extra_guards` and restoring them on SAT model flips.
+- **Miniscoped Plaisted–Greenbaum Tseitin renaming (`clausifier.ex`):** parameterizes `def_<hash>` only by variables shared with sibling disjunction branches (`ctx_vars`), universally closing local variables inside the definition hash so independent branches get 0-ary `$o` splitting atoms (`SYO069^4.001` 198 ms, `SYO069^4.002` 4.5 s).
+- **Eager in-place Destructive Equality Resolution (DER) (`prover.ex`):** eagerly simplifies `X != t | C` to `C[X := t]` via `:subst` + `:refl` + `:resolve`.
+- **Higher-order choice & Boolean-domain extensionality (`choice.ex`, `prover.ex`):** binary curried Hilbert choice (`SYO533^1` 7 ms), functional Hilbert choice (`LCL728^5` 1 ms), Skolem-free `$o > T` Boolean-domain extensionality (`SYO505^1` 15 ms), and `resolve_with_constraints/2` early halt.
+- **Native Rustler memoized conjecture-relative symbol weight (`arena.rs`, `prover.ex`):** `nif_arena_set_conj_syms` / `nif_arena_clause_conj_weight` (`conj_weight: 4`, 20–34% wall speedup on large theories).
+
+### Completed in `opt11` (`563b7544` → **199 / 300 Dev**, **217 / 400 CASC-J13**)
+- **Cycle-free `Clausifier.extract_definitions` (`clausifier.ex`):** iterative leaf-peeling cycle removal drops mutually recursive equivalence pairs (`A <-> B`, e.g., `ord_less_nat <-> ord_less_eq_nat` in Sledgehammer ITP problems) back to axioms instead of 6-level cyclic unfolding.
+- **Top-level conjecture implication peeling (`clausifier.ex`):** peels `H1 => (H2 => ... => G)` into `:hypothesis` axioms (preprocessed with `bridge_def_map`) + actual conjecture `G` when true `SInE` (`:sine != nil`) or `:peel_conjecture` is active, unlocking Megalodon/SEU problems (`SEU763^1` 1.21 s, `SEU734^1` 5.45 s, `SEU681^1` 6.63 s, `SEU705^1` 7.16 s) with zero regressions on `SEU760^1`/`SEU761^1`.
+- **Configurable `max_unfolded_size` with beta-small definition promotion (`clausifier.ex`, `prover.ex`, `portfolio.ex`):** keeps huge object definitions (`nat`, `plus`) opaque while promoting definitions like `n_is = e_is @ nat` that beta-reduce below `max_unfolded_size` (`^X, Y: X = Y`), unlocking `NUM642^4` (3.88 s) and `NUM668^4` (3.52 s).
+- **Goal-directed large-theory SInE/AVATAR schedules (`schedule.ex`):** added `:sine_goal_med` (`sine: "1.5;60;3", max_unfolded_size: 60, avatar: true, pick_ratio: [goal: 4, score: 2, age: 1]`) and `:sine_goal_av` (`sine: "2.0;200;4", unfold: :formulas, avatar: true, literal_selection: :neg_max, renaming: true, pick_ratio: [goal: 4, score: 2, age: 1]`), plus upgraded short-timeout and multi-core (`cores >= 2`) strategy ordering.
+- **Bounded `Tstp.origins/3` (`tstp.ex`):** filters candidate clauses by leaf literal count and atom tree size with early stop and 2 s budget, cutting `NUM668^4` TSTP rendering from >68 s (`exit=124`) to **79 ms** (860× faster).
+
+### Standing After `opt11` (1 Core 60 s Stock, 100% LCF-Verified, 0 Wrong)
+- **`tptp_thf0_dev` (300 problems):** **199 / 300** (**173 / 240 THM [173/173 LCF]** + **26 / 60 CSA/SAT**, **0 wrong**, **0 errors**): **+10 / −0** vs `opt10` ($p = 0.00195$), **+20 / −0** vs `opt8` ($p = 1.91 \times 10^{-6}$), **+26 / −0** vs `opt3` ($p = 2.98 \times 10^{-8}$), **+38 / −0** vs baseline `astraea_lsup_cr` ($p = 7.28 \times 10^{-12}$). Beats E-HO 3.5.1 1c on both THM (173 vs 172) and total (199 vs 172), ties Vampire 5.1.0 1c on THM (173 vs 173) while beating it on total (199 vs 173), and beats both Vampire 4c (183) and E-HO 4c (182) on total problems solved.
+- **`tptp_thf_csa_sat` (469 traps, 10 s):** **0 / 469 wrong**, **0 errors**.
+- **`casc_j13_manifest` (400 problems, 60 s 1c stock):** **217 / 400** (**217/217 LCF-verified**, **0 wrong**, 1 missing file `SEV085^5` in TPTP v9.3.1) — up from **147 / 400** (`astraea_v2` stock, **+70** = +47.6%), **117 / 400** (Leo-III 1.8.1 stock, **+100**), and **160 / 400** (Leo-III 1.8.0 CASC-J13 multi-core, **+57**).
+
+### Next Opportunities (`opt12+`)
+1. **Higher-order predicate instantiation (`SEV` / `AGT` / `GEG` / `LCL`):** instantiate applied predicate variables `X : T1 > ... > $o` with existing signature predicates and partial applications (`R @ c`, Sahlqvist correspondence) with immediate simplification/resolution before `forward_subsumed` (`SEV011^5`, `SEV212^5`, `AGT027^2`, `GEG003^1`, `LCL717^1`).
+2. **Finite-type / Ramsey SAT encoding (`GRA` 0/22 on CASC-J13):** propositional / Boolean-domain reduction for small finite types like `$o > $o` and `($o > $o) > $o`.
+3. **Multi-core (4c / 8c) & cooperative `+E` LCF-verified benchmarks on CASC-J13** to push past E-HO 3.5.1 (324/400) and Vampire 5.0 (354/400) at CASC multi-core parity.
