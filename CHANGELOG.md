@@ -12,7 +12,14 @@ changed, the measured effect and the commit. Benchmark claims follow
   irrelevant-axiom experiment. Reduces a problem to the axioms cited by an
   external proof plus the k next-ranked axioms of the premise model and runs
   `goal_standard` or the 1-core schedule on it, one CSV row per (problem, k, mode)
-  with status, time and given clauses per second.
+  with status, time and given clauses per second (`23ffce5e`). Modes `goal`,
+  `schedule`, `premise<N>`; `--profile` (tprof) and `--opts` for extra prover options.
+
+### Documentation
+- Thesis log Entry 028: irrelevant-axiom curve at opt12b. A single strategy loses
+  proofs from about +20-32 extra axioms (Entry 021: +6-20), with a flat profile; on
+  the training split 51 -> 48 / 44 / 34 / 24 proofs at +8 / +32 / +128 / no selection.
+  Level queue, SOS and P1 slices give no gain. Remaining Dev gap: 7 search, 2 selection.
 
 ## Earlier work on branch `astraea`
 
