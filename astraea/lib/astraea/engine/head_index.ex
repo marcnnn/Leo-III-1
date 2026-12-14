@@ -12,6 +12,12 @@ defmodule Astraea.Engine.HeadIndex do
 
   alias Astraea.Arena
 
+  # Local, inlined node access: one remote call less per node on the hottest
+  # traversals (Erlang inlines only within a module).
+  @compile {:inline, node: 2}
+  defp node(%Arena{native: nil, nodes: nodes}, id), do: Map.fetch!(nodes, id)
+  defp node(%Arena{native: ref}, id), do: Astraea.Native.nif_arena_get_node(ref, id)
+
   @tag_const 1
   @tag_fvar 3
   @tag_app 4
@@ -27,7 +33,7 @@ defmodule Astraea.Engine.HeadIndex do
   @doc "Head key of a term: rigid symbol, `:flex` for a variable head, else the node tag."
   @spec head(Arena.t(), Arena.term_id()) :: term()
   def head(%Arena{} = arena, term_id) do
-    case Arena.get_node(arena, term_id) do
+    case node(arena, term_id) do
       {@tag_app, _, _, fun, _} -> head(arena, fun)
       {@tag_fvar, _, _, _, _} -> :flex
       {tag, _, _, sym, _} when tag in [@tag_const, @tag_skolem, @tag_comb] -> {tag, sym}

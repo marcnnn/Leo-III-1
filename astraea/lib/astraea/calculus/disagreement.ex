@@ -21,6 +21,12 @@ defmodule Astraea.Calculus.Disagreement do
   alias Astraea.Arena
   alias Astraea.Calculus.Terms
 
+  # Local, inlined node access: one remote call less per node on the hottest
+  # traversals (Erlang inlines only within a module).
+  @compile {:inline, node: 2}
+  defp node(%Arena{native: nil, nodes: nodes}, id), do: Map.fetch!(nodes, id)
+  defp node(%Arena{native: ref}, id), do: Astraea.Native.nif_arena_get_node(ref, id)
+
   @tag_eq 6
 
   @spec pairs(Arena.t(), Arena.term_id(), Arena.term_id(), pos_integer(), keyword()) ::
@@ -38,7 +44,7 @@ defmodule Astraea.Calculus.Disagreement do
   end
 
   defp decompose_atoms(arena, a1, a2, max, flex?) do
-    case {Arena.get_node(arena, a1), Arena.get_node(arena, a2)} do
+    case {node(arena, a1), node(arena, a2)} do
       _ when a1 == a2 ->
         :error
 
@@ -109,5 +115,5 @@ defmodule Astraea.Calculus.Disagreement do
   defp applied_var?(arena, term_id),
     do: Terms.flex?(arena, term_id) and not Terms.fvar?(arena, term_id)
 
-  defp eq?(arena, term_id), do: match?({@tag_eq, _, _, _, _}, Arena.get_node(arena, term_id))
+  defp eq?(arena, term_id), do: match?({@tag_eq, _, _, _, _}, node(arena, term_id))
 end

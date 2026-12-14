@@ -3162,8 +3162,15 @@ defmodule Astraea.Prover do
     {cutoff(%{state | arena: arena, next_fvar_id: next_fvar}, cut), substs}
   end
 
+  # Bounds of one delayed-unification step. The keys are disjoint from the unify
+  # bounds, so appending equals `Keyword.merge/2` without its per-call filtering.
+  @delayed_bounds [max_constraints: 1, max_constrained: 1]
+
   defp unifiers_with_constraints(%__MODULE__{} = state, pairs, opts) do
-    bounds = Keyword.merge(effective_unify_bounds(state), opts)
+    bounds =
+      if opts == :delayed,
+        do: effective_unify_bounds(state) ++ @delayed_bounds,
+        else: Keyword.merge(effective_unify_bounds(state), opts)
 
     {arena, next_fvar, substs, constraints, cut} =
       Unify.unifiers_with_constraints(state.arena, pairs, state.next_fvar_id, bounds)
@@ -3171,12 +3178,22 @@ defmodule Astraea.Prover do
     {cutoff(%{state | arena: arena, next_fvar_id: next_fvar}, cut), substs, constraints}
   end
 
-  defp neg_eq_count(arena, lits) do
-    Enum.count(lits, fn
-      {:neg, atom_id} -> match?({@tag_eq, _, _, _, _}, Arena.get_node(arena, atom_id))
-      _ -> false
-    end)
+  # True iff `lits` has at most one negative equation (the delayed-unification
+  # condition). Walks the MapSet's key map directly and stops at the second one.
+  defp few_neg_eqs?(arena, %MapSet{map: lits_map}),
+    do: few_neg_eqs?(arena, :maps.next(:maps.iterator(lits_map)), 0)
+
+  defp few_neg_eqs?(_arena, :none, _seen), do: true
+
+  defp few_neg_eqs?(arena, {{:neg, atom_id}, _, iter}, seen) do
+    case Arena.get_node(arena, atom_id) do
+      {@tag_eq, _, _, _, _} when seen >= 1 -> false
+      {@tag_eq, _, _, _, _} -> few_neg_eqs?(arena, :maps.next(iter), seen + 1)
+      _ -> few_neg_eqs?(arena, :maps.next(iter), seen)
+    end
   end
+
+  defp few_neg_eqs?(arena, {_lit, _, iter}, seen), do: few_neg_eqs?(arena, :maps.next(iter), seen)
 
   defp atom_unifiers_with_constraints(%__MODULE__{} = state, a1, a2, orient, opts) do
     problems =
@@ -3214,12 +3231,17 @@ defmodule Astraea.Prover do
             true -> Enum.uniq(s1 ++ s2)
           end
 
+        max_constrained =
+          if opts == :delayed,
+            do: @delayed_bounds[:max_constrained],
+            else: Keyword.get(opts, :max_constrained, 1)
+
         constraints =
           case {c1, c2} do
             {[], []} -> []
-            {[], _} -> Enum.take(c2, Keyword.get(opts, :max_constrained, 1))
-            {_, []} -> Enum.take(c1, Keyword.get(opts, :max_constrained, 1))
-            _ -> Enum.uniq(c1 ++ c2) |> Enum.take(Keyword.get(opts, :max_constrained, 1))
+            {[], _} -> Enum.take(c2, max_constrained)
+            {_, []} -> Enum.take(c1, max_constrained)
+            _ -> Enum.uniq(c1 ++ c2) |> Enum.take(max_constrained)
           end
 
         {st2, substs, constraints}
@@ -3671,15 +3693,12 @@ defmodule Astraea.Prover do
     each_inference(state, lit_pairs, fn st, {pos_c, pos_atom, neg_c, neg_atom, orient} ->
       can_delay? =
         st.higher_order and st.delayed_unification? and
-          neg_eq_count(st.arena, pos_c.lits) < 2 and
-          neg_eq_count(st.arena, neg_c.lits) < 2
+          few_neg_eqs?(st.arena, pos_c.lits) and
+          few_neg_eqs?(st.arena, neg_c.lits)
 
       if can_delay? do
         {st, substs, constraints} =
-          atom_unifiers_with_constraints(st, pos_atom, neg_atom, orient,
-            max_constraints: 1,
-            max_constrained: 1
-          )
+          atom_unifiers_with_constraints(st, pos_atom, neg_atom, orient, :delayed)
 
         with {:cont, st, items1} <-
                each_inference(st, substs, &resolve_with(&1, pos_c, pos_atom, neg_c, neg_atom, &2)),
@@ -3973,8 +3992,8 @@ defmodule Astraea.Prover do
 
         can_delay? =
           state.higher_order and state.delayed_unification? and
-            neg_eq_count(state.arena, eq_clause.lits) < 2 and
-            neg_eq_count(state.arena, target_disjoint.lits) < 2
+            few_neg_eqs?(state.arena, eq_clause.lits) and
+            few_neg_eqs?(state.arena, target_disjoint.lits)
 
         with {:cont, state, items} <-
                each_inference(state, candidates, fn st,
@@ -3982,10 +4001,7 @@ defmodule Astraea.Prover do
                                                       cand ->
                  if can_delay? do
                    {st, substs, constraints} =
-                     unifiers_with_constraints(st, [{from_term, subterm_id}],
-                       max_constraints: 1,
-                       max_constrained: 1
-                     )
+                     unifiers_with_constraints(st, [{from_term, subterm_id}], :delayed)
 
                    with {:cont, st, items1} <-
                           each_inference(
@@ -6110,13 +6126,22 @@ defmodule Astraea.Prover do
     do: {state, pairs}
 
   defp flex_filter(%__MODULE__{} = state, pairs, atoms_of) do
-    {kept, skipped} =
-      Enum.split_with(pairs, fn pair ->
-        {a1, a2} = atoms_of.(pair)
-        flex_ok?(state.arena, a1, a2) and flex_ok?(state.arena, a2, a1)
-      end)
+    arena = state.arena
 
-    {cutoff(state, length(skipped)), kept}
+    {kept, skipped} =
+      :lists.foldl(
+        fn pair, {kept, skipped} ->
+          {a1, a2} = atoms_of.(pair)
+
+          if flex_ok?(arena, a1, a2) and flex_ok?(arena, a2, a1),
+            do: {[pair | kept], skipped},
+            else: {kept, skipped + 1}
+        end,
+        {[], 0},
+        pairs
+      )
+
+    {cutoff(state, skipped), :lists.reverse(kept)}
   end
 
   # `F @ args` may meet `other` if `other` is ground, contains one of the `args` (the
@@ -6225,9 +6250,7 @@ defmodule Astraea.Prover do
     if MapSet.size(fvar_ids) == 0 do
       %{}
     else
-      Map.filter(subst, fn {fvar_id, _rep} ->
-        MapSet.member?(fvar_ids, fvar_id)
-      end)
+      :maps.intersect(fvar_ids.map, subst)
     end
   end
 

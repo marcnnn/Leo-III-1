@@ -15,6 +15,12 @@ defmodule Astraea.Calculus.Terms do
 
   alias Astraea.Arena
 
+  # Local, inlined node access: one remote call less per node on the hottest
+  # traversals (Erlang inlines only within a module).
+  @compile {:inline, node: 2}
+  defp node(%Arena{native: nil, nodes: nodes}, id), do: Map.fetch!(nodes, id)
+  defp node(%Arena{native: ref}, id), do: Astraea.Native.nif_arena_get_node(ref, id)
+
   @tag_const 1
   @tag_bvar 2
   @tag_fvar 3
@@ -53,7 +59,7 @@ defmodule Astraea.Calculus.Terms do
   """
   @spec view(Arena.t(), Arena.term_id()) :: view()
   def view(%Arena{} = arena, term_id) do
-    case Arena.get_node(arena, term_id) do
+    case node(arena, term_id) do
       {@tag_eq, _, _, l, r} -> {:rigid, {:eq, Arena.type_of(arena, l)}, [{l, 0}, {r, 0}]}
       {@tag_not, _, _, a, _} -> {:rigid, :not, [{a, 0}]}
       {@tag_or, _, _, l, r} -> {:rigid, :or, [{l, 0}, {r, 0}]}
@@ -66,7 +72,7 @@ defmodule Astraea.Calculus.Terms do
   defp spine_view(arena, term_id) do
     {head, args} = spine(arena, term_id)
 
-    case Arena.get_node(arena, head) do
+    case node(arena, head) do
       {@tag_fvar, _, _, _, _} -> {:flex, head, args}
       _ -> {:rigid, {:sym, head}, Enum.map(args, &{&1, 0})}
     end
@@ -79,7 +85,7 @@ defmodule Astraea.Calculus.Terms do
   def spine(%Arena{} = arena, term_id), do: spine(arena, term_id, [])
 
   defp spine(arena, term_id, args) do
-    case Arena.get_node(arena, term_id) do
+    case node(arena, term_id) do
       {@tag_app, _, _, fun, arg} -> spine(arena, fun, [arg | args])
       _ -> {term_id, args}
     end
@@ -103,18 +109,18 @@ defmodule Astraea.Calculus.Terms do
   @doc "Returns true iff a free variable occurs in `term_id` (O(1) flag test)."
   @spec has_fvar?(Arena.t(), Arena.term_id()) :: boolean()
   def has_fvar?(%Arena{} = arena, term_id) do
-    {_tag, flags, _ty, _l, _r} = Arena.get_node(arena, term_id)
+    {_tag, flags, _ty, _l, _r} = node(arena, term_id)
     band(flags, @flag_has_fvar) != 0
   end
 
   @doc "Node tag of `term_id`."
   @spec tag(Arena.t(), Arena.term_id()) :: non_neg_integer()
-  def tag(%Arena{} = arena, term_id), do: elem(Arena.get_node(arena, term_id), 0)
+  def tag(%Arena{} = arena, term_id), do: elem(node(arena, term_id), 0)
 
   @doc "The de Bruijn index of a bound-variable node."
   @spec bvar_index(Arena.t(), Arena.term_id()) :: non_neg_integer()
   def bvar_index(%Arena{} = arena, term_id) do
-    {@tag_bvar, _, _, idx, _} = Arena.get_node(arena, term_id)
+    {@tag_bvar, _, _, idx, _} = node(arena, term_id)
     idx
   end
 
@@ -126,7 +132,7 @@ defmodule Astraea.Calculus.Terms do
   @doc "Returns true iff `term_id` is the constant named `name`."
   @spec const_named?(Arena.t(), Arena.term_id(), String.t()) :: boolean()
   def const_named?(%Arena{} = arena, term_id, name) do
-    case Arena.get_node(arena, term_id) do
+    case node(arena, term_id) do
       {@tag_const, _, _, sym, _} -> Arena.symbol_name(arena, sym) == name
       _ -> false
     end
@@ -137,7 +143,7 @@ defmodule Astraea.Calculus.Terms do
   def subterm?(%Arena{} = _arena, term_id, term_id), do: true
 
   def subterm?(%Arena{} = arena, term_id, sub) do
-    case Arena.get_node(arena, term_id) do
+    case node(arena, term_id) do
       {tag, _, _, l, r} when tag in [@tag_app, @tag_eq, @tag_or] ->
         subterm?(arena, l, sub) or subterm?(arena, r, sub)
 
@@ -229,7 +235,7 @@ defmodule Astraea.Calculus.Terms do
   """
   @spec eta_body(Arena.t(), Arena.term_id()) :: {Arena.t(), Arena.term_id()}
   def eta_body(%Arena{} = arena, term_id) do
-    case Arena.get_node(arena, term_id) do
+    case node(arena, term_id) do
       {@tag_lam, _, _, _dom, body} ->
         {arena, body}
 
@@ -263,7 +269,7 @@ defmodule Astraea.Calculus.Terms do
   end
 
   defp rename_loose!(arena, term_id, renaming, depth, memo) do
-    {tag, flags, ty, left, right} = Arena.get_node(arena, term_id)
+    {tag, flags, ty, left, right} = node(arena, term_id)
     ld = bsr(flags, 3)
 
     cond do
