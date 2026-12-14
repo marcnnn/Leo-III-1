@@ -15,7 +15,9 @@ changed, the measured effect and the commit. Benchmark claims follow
   a GC over the whole prover heap. Mac, `goal_standard`, fixed iteration counts,
   `+S 1:1`: ITP048^1 5813 -> 2676 ms, NUM765^4 5485 -> 2712 ms, ITP124^1 3303 ->
   2003 ms, LCL717^1 unchanged; identical searches. A larger `min_heap_size` on top
-  gives 1-3 % for 3-4x memory and stays off.
+  gives 1-3 % for 3-4x memory and stays off. allegro, 1 core 60 s, paired with
+  opt12b: Dev 204 vs 202 (+ITP048^1, which no opt12b run proves, +SEU705^1 noise;
+  0 lost, 0 wrong), CASC-J13 244 = 244 (`81606961`, thesis log Entry 030).
 
 ### Added
 - `scripts/astraea_axiom_curve.exs`: repeatable version of the Entry 021
