@@ -600,7 +600,8 @@ defmodule Astraea.Prover do
       ord_opts: ord_opts,
       demod_opts: [bool_rules: higher_order, term_ordering: ord_opts.term_ordering],
       fingerprints?: Keyword.get(opts, :fingerprints, true),
-      fingerprint_backend: resolve_fingerprint_backend(Keyword.get(opts, :fingerprint_backend, :auto)),
+      fingerprint_backend:
+        resolve_fingerprint_backend(Keyword.get(opts, :fingerprint_backend, :auto)),
       paramod_flex?: Keyword.get(opts, :paramod_flex, false),
       green_targets?: Keyword.get(opts, :green_targets, false),
       flex_resolution: Keyword.get(opts, :flex_resolution, :ground),
@@ -678,7 +679,33 @@ defmodule Astraea.Prover do
         finalize_proof(state, empty_id)
 
       {:cont, state} ->
-        saturation_loop(state)
+        with_gc_tuning(opts, fn -> saturation_loop(state) end)
+    end
+  end
+
+  # The given-clause loop allocates many short-lived off-heap binaries and NIF
+  # resources (NativeArena handles, canonical clause signatures). With the default
+  # binary virtual heap (~46k words) every few hundred KB of them force a GC that
+  # rescans the whole, large prover heap; on ITP048^1/NUM765^4 that was ~45% of
+  # wall time. Raising the thresholds for the loop's lifetime trades a bounded
+  # amount of dead-binary memory for far fewer collections.
+  @gc_min_bin_vheap 8_000_000
+  @gc_min_heap 0
+
+  defp with_gc_tuning(opts, fun) do
+    flags =
+      [
+        min_bin_vheap_size: Keyword.get(opts, :gc_min_bin_vheap, @gc_min_bin_vheap),
+        min_heap_size: Keyword.get(opts, :gc_min_heap, @gc_min_heap)
+      ]
+      |> Enum.filter(fn {_flag, words} -> is_integer(words) and words > 0 end)
+
+    old = Enum.map(flags, fn {flag, words} -> {flag, Process.flag(flag, words)} end)
+
+    try do
+      fun.()
+    after
+      Enum.each(old, fn {flag, words} -> Process.flag(flag, words) end)
     end
   end
 
@@ -994,7 +1021,13 @@ defmodule Astraea.Prover do
 
     case given do
       %{lazy: recipe} ->
-        materialize_and_step(%{state | passive: passive, iter_cutoffs: 0}, recipe, prev_slot, prev_taken, guided)
+        materialize_and_step(
+          %{state | passive: passive, iter_cutoffs: 0},
+          recipe,
+          prev_slot,
+          prev_taken,
+          guided
+        )
 
       _ ->
         process_given(%{state | iter_cutoffs: 0}, given, passive, prev_slot, prev_taken, guided)
@@ -1116,7 +1149,8 @@ defmodule Astraea.Prover do
                   restore_and_continue(st2, prev_slot, prev_taken, guided)
 
                 true ->
-                  sig_key = if item.id == raw_id, do: raw_sig_key, else: clause_sig_key(st2.arena, item)
+                  sig_key =
+                    if item.id == raw_id, do: raw_sig_key, else: clause_sig_key(st2.arena, item)
 
                   if item.id != raw_id and MapSet.member?(st2.seen_clauses, sig_key) do
                     restore_and_continue(st2, prev_slot, prev_taken, guided)
@@ -2532,7 +2566,8 @@ defmodule Astraea.Prover do
           {unit_pol, unit_atom} = unit_c.unit_lit
 
           with true <- unit_c.id != clause_item.id,
-               true <- guards_within?(unit_c, clause_item) or (state.avatar and state.avatar_model),
+               true <-
+                 guards_within?(unit_c, clause_item) or (state.avatar and state.avatar_model),
                {:ok, subst} <- Arena.match_pattern(state.arena, unit_atom, target_atom),
                true <- Demodulator.idempotent?(state.arena, subst) do
             {:unit_subst, pol, target_atom, unit_c, unit_pol, unit_atom, subst}
@@ -2728,8 +2763,8 @@ defmodule Astraea.Prover do
               c ->
                 if MapSet.size(c.lits) <= item_size and
                      (guards_within?(c, item) or (state.avatar and state.avatar_model)),
-                  do: [c | acc],
-                  else: acc
+                   do: [c | acc],
+                   else: acc
             end
           end)
 
@@ -2773,6 +2808,7 @@ defmodule Astraea.Prover do
                       extra = MapSet.difference(active_c.guards, item.guards)
                       lock_reduced(st, item, extra)
                     end
+
                   depth = max(item.depth, active_c.depth)
                   guards = MapSet.union(item.guards, active_c.guards)
 
@@ -3699,8 +3735,12 @@ defmodule Astraea.Prover do
       w_na = elem(Arena.term_weight_and_vars(arena, neg_atom), 0)
       subst_w = subst_extra_weight(arena, subst)
       est_w = max(pos_c.weight + neg_c.weight - w_pa - w_na + subst_w, est_lits)
-      est_fvars = max(MapSet.size(pos_c.fvar_ids) + MapSet.size(neg_c.fvar_ids) - map_size(subst), 0)
+
+      est_fvars =
+        max(MapSet.size(pos_c.fvar_ids) + MapSet.size(neg_c.fvar_ids) - map_size(subst), 0)
+
       depth = max(pos_c.depth, neg_c.depth) + 1
+
       {st, lazy_item} =
         make_lazy_item(
           st,
@@ -3899,7 +3939,10 @@ defmodule Astraea.Prover do
           case target_disjoint do
             %{subterms_by_atom: sub_map, skipped_flex_eligible: skipped} ->
               {cutoff(state, skipped),
-               for({pol, target_atom} <- target_eligible, do: {pol, target_atom, Map.fetch!(sub_map, target_atom)})}
+               for(
+                 {pol, target_atom} <- target_eligible,
+                 do: {pol, target_atom, Map.fetch!(sub_map, target_atom)}
+               )}
 
             _ ->
               {subs_list, skipped} =
@@ -3957,7 +4000,13 @@ defmodule Astraea.Prover do
                               each_inference(
                                 st,
                                 constraints,
-                                &paramod_with_constraints(&1, eq_clause, target_disjoint, cand, &2)
+                                &paramod_with_constraints(
+                                  &1,
+                                  eq_clause,
+                                  target_disjoint,
+                                  cand,
+                                  &2
+                                )
                               )
                           ) do
                      {:cont, st, items2 ++ items1}
@@ -4035,11 +4084,17 @@ defmodule Astraea.Prover do
       w_from = elem(Arena.term_weight_and_vars(arena, from_term), 0)
       w_to = elem(Arena.term_weight_and_vars(arena, to_term), 0)
       subst_w = subst_extra_weight(arena, subst)
-      est_w = max(eq_clause.weight + target_disjoint.weight - w_eq + (w_to - w_from) + subst_w, est_lits)
+
+      est_w =
+        max(
+          eq_clause.weight + target_disjoint.weight - w_eq + (w_to - w_from) + subst_w,
+          est_lits
+        )
 
       est_fvars =
         max(
-          MapSet.size(eq_clause.fvar_ids) + MapSet.size(target_disjoint.fvar_ids) - map_size(subst),
+          MapSet.size(eq_clause.fvar_ids) + MapSet.size(target_disjoint.fvar_ids) -
+            map_size(subst),
           0
         )
 
@@ -4340,7 +4395,9 @@ defmodule Astraea.Prover do
                     add_aux_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
 
                   taut_step = {:cnf, st.next_step_id, refl.id, {:pos, eq_eq}, {:bool_eq, :left}}
-                  {st, taut} = add_aux_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
+
+                  {st, taut} =
+                    add_aux_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
 
                   {st, eq_pair} =
                     rewrite_constraint_side(st, taut, eq, s, t, :pos, eq_pair, depth, guards)
@@ -4563,7 +4620,16 @@ defmodule Astraea.Prover do
     {subs, skipped}
   end
 
-  defp do_collect_subterms_and_flex(arena, term_id, check_loose?, paramod_flex?, fp?, subs, skipped, seen) do
+  defp do_collect_subterms_and_flex(
+         arena,
+         term_id,
+         check_loose?,
+         paramod_flex?,
+         fp?,
+         subs,
+         skipped,
+         seen
+       ) do
     if MapSet.member?(seen, term_id) do
       {subs, skipped, seen}
     else
@@ -4590,16 +4656,52 @@ defmodule Astraea.Prover do
 
       case tag do
         @tag_not ->
-          do_collect_subterms_and_flex(arena, left, loose?, paramod_flex?, fp?, subs, skipped, seen)
+          do_collect_subterms_and_flex(
+            arena,
+            left,
+            loose?,
+            paramod_flex?,
+            fp?,
+            subs,
+            skipped,
+            seen
+          )
 
         t when t in [@tag_app, @tag_eq, @tag_or] ->
           {subs, skipped, seen} =
-            do_collect_subterms_and_flex(arena, left, loose?, paramod_flex?, fp?, subs, skipped, seen)
+            do_collect_subterms_and_flex(
+              arena,
+              left,
+              loose?,
+              paramod_flex?,
+              fp?,
+              subs,
+              skipped,
+              seen
+            )
 
-          do_collect_subterms_and_flex(arena, right, loose?, paramod_flex?, fp?, subs, skipped, seen)
+          do_collect_subterms_and_flex(
+            arena,
+            right,
+            loose?,
+            paramod_flex?,
+            fp?,
+            subs,
+            skipped,
+            seen
+          )
 
         @tag_lam ->
-          do_collect_subterms_and_flex(arena, right, true, paramod_flex?, fp?, subs, skipped, seen)
+          do_collect_subterms_and_flex(
+            arena,
+            right,
+            true,
+            paramod_flex?,
+            fp?,
+            subs,
+            skipped,
+            seen
+          )
 
         _ ->
           {subs, skipped, seen}
@@ -4740,7 +4842,10 @@ defmodule Astraea.Prover do
           {:ok, arena, [{:neg, _fa_id} = fa_lit]} ->
             fa_lits = given.lits |> MapSet.delete(lit) |> MapSet.put(fa_lit)
             fa_step = {:cnf, st.next_step_id, given.id, lit, :ext}
-            {st, fa_item} = add_aux_step(%{st | arena: arena}, fa_step, fa_lits, given.depth + 1, given.guards)
+
+            {st, fa_item} =
+              add_aux_step(%{st | arena: arena}, fa_step, fa_lits, given.depth + 1, given.guards)
+
             st = %{st | arena: Arena.sync_meta(st.arena)}
 
             case ProofChecker.expand_literal(st.arena, fa_lit, :skolem) do
@@ -4753,7 +4858,15 @@ defmodule Astraea.Prover do
                     if sk != nil and Arena.type_of(arena, sk) == Arena.ty_o() do
                       ext_lits = fa_item.lits |> MapSet.delete(fa_lit) |> MapSet.put(ext_lit)
                       ext_step = {:cnf, st.next_step_id, fa_item.id, fa_lit, :skolem}
-                      {st, ext_item} = add_aux_step(%{st | arena: arena}, ext_step, ext_lits, given.depth + 1, given.guards)
+
+                      {st, ext_item} =
+                        add_aux_step(
+                          %{st | arena: arena},
+                          ext_step,
+                          ext_lits,
+                          given.depth + 1,
+                          given.guards
+                        )
 
                       {arena, sk_eq} = Arena.mk_eq(st.arena, sk, sk)
 
@@ -4776,27 +4889,48 @@ defmodule Astraea.Prover do
                         )
 
                       {:cont, st, [item_false, item_true]} =
-                        Enum.reduce([{:pos, "$true"}, {:neg, "$false"}], {:cont, st, []}, fn {case_pol, truth},
-                                                                                             {:cont, st, acc} ->
-                          {arena, truth_const} = Arena.mk_const(st.arena, truth, :o)
-                          {arena, case_eq} = Arena.mk_eq(arena, sk, truth_const)
-                          lifted_lits = taut.lits |> MapSet.delete({case_pol, sk}) |> MapSet.put({:pos, case_eq})
-                          lstep = {:cnf, st.next_step_id, taut.id, {case_pol, sk}, :lift_bool}
-                          {st, lifted} = add_aux_step(%{st | arena: arena}, lstep, lifted_lits, 0)
+                        Enum.reduce(
+                          [{:pos, "$true"}, {:neg, "$false"}],
+                          {:cont, st, []},
+                          fn {case_pol, truth}, {:cont, st, acc} ->
+                            {arena, truth_const} = Arena.mk_const(st.arena, truth, :o)
+                            {arena, case_eq} = Arena.mk_eq(arena, sk, truth_const)
 
-                          {arena, replaced} = replace_subterm(st.arena, ext_eq, sk, truth_const)
-                          {arena, new_atom} = Arena.beta_eta_norm(arena, replaced)
+                            lifted_lits =
+                              taut.lits
+                              |> MapSet.delete({case_pol, sk})
+                              |> MapSet.put({:pos, case_eq})
 
-                          lits =
-                            ext_item.lits
-                            |> MapSet.delete(ext_lit)
-                            |> MapSet.put({:neg, new_atom})
-                            |> MapSet.union(MapSet.delete(lifted.lits, {:pos, case_eq}))
+                            lstep = {:cnf, st.next_step_id, taut.id, {case_pol, sk}, :lift_bool}
 
-                          pstep = {:paramod, st.next_step_id, lifted.id, ext_item.id, case_eq, ext_lit, {:neg, new_atom}}
-                          {st, item} = add_aux_step(%{st | arena: arena}, pstep, lits, given.depth + 1, given.guards)
-                          {:cont, st, [item | acc]}
-                        end)
+                            {st, lifted} =
+                              add_aux_step(%{st | arena: arena}, lstep, lifted_lits, 0)
+
+                            {arena, replaced} = replace_subterm(st.arena, ext_eq, sk, truth_const)
+                            {arena, new_atom} = Arena.beta_eta_norm(arena, replaced)
+
+                            lits =
+                              ext_item.lits
+                              |> MapSet.delete(ext_lit)
+                              |> MapSet.put({:neg, new_atom})
+                              |> MapSet.union(MapSet.delete(lifted.lits, {:pos, case_eq}))
+
+                            pstep =
+                              {:paramod, st.next_step_id, lifted.id, ext_item.id, case_eq,
+                               ext_lit, {:neg, new_atom}}
+
+                            {st, item} =
+                              add_aux_step(
+                                %{st | arena: arena},
+                                pstep,
+                                lits,
+                                given.depth + 1,
+                                given.guards
+                              )
+
+                            {:cont, st, [item | acc]}
+                          end
+                        )
 
                       if MapSet.member?(item_false.lits, {:pos, sk}) and
                            MapSet.member?(item_true.lits, {:neg, sk}) do
@@ -4806,8 +4940,12 @@ defmodule Astraea.Prover do
                             MapSet.delete(item_true.lits, {:neg, sk})
                           )
 
-                        rstep = {:resolve, st.next_step_id, item_false.id, item_true.id, {:pos, sk}}
-                        {st, elim_item} = add_step(st, rstep, elim_lits, given.depth + 1, given.guards)
+                        rstep =
+                          {:resolve, st.next_step_id, item_false.id, item_true.id, {:pos, sk}}
+
+                        {st, elim_item} =
+                          add_step(st, rstep, elim_lits, given.depth + 1, given.guards)
+
                         clausify_item(st, elim_item, bool_ext: true)
                       else
                         {:cont, st, []}
@@ -4940,7 +5078,10 @@ defmodule Astraea.Prover do
 
       Enum.reduce(positions, {:cont, st, []}, fn p, {:cont, st, acc} ->
         {arena, witness} = Choice.binary_witness(st.arena, t1, t2, p)
-        {st, inst} = emit_subst_step(%{st | arena: arena}, given, %{var_id => witness}, given.depth + 1)
+
+        {st, inst} =
+          emit_subst_step(%{st | arena: arena}, given, %{var_id => witness}, given.depth + 1)
+
         {:cont, st, [inst | acc]}
       end)
     end)
@@ -5071,8 +5212,8 @@ defmodule Astraea.Prover do
 
     {st, pos, neg} =
       Enum.reduce_while(pairs, {st, {pos_c, pos_atom}, {neg_c, neg_atom}}, fn {s0, t0},
-                                                                             {st, {_, pa} = pos,
-                                                                              {_, na} = neg} ->
+                                                                              {st, {_, pa} = pos,
+                                                                               {_, na} = neg} ->
         if pa == na do
           {:halt, {st, pos, neg}}
         else
@@ -5084,7 +5225,10 @@ defmodule Astraea.Prover do
           {arena, eq} = Arena.mk_eq(st.arena, s, t)
           {arena, eq_eq} = Arena.mk_eq(arena, eq, eq)
           refl_step = {:refl, st.next_step_id, eq}
-          {st, refl} = add_aux_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
+
+          {st, refl} =
+            add_aux_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
+
           taut_step = {:cnf, st.next_step_id, refl.id, {:pos, eq_eq}, {:bool_eq, :left}}
           {st, taut} = add_aux_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
 
@@ -5166,7 +5310,10 @@ defmodule Astraea.Prover do
           {arena, eq} = Arena.mk_eq(st.arena, s, t)
           {arena, eq_eq} = Arena.mk_eq(arena, eq, eq)
           refl_step = {:refl, st.next_step_id, eq}
-          {st, refl} = add_aux_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
+
+          {st, refl} =
+            add_aux_step(%{st | arena: arena}, refl_step, MapSet.new([{:pos, eq_eq}]), 0)
+
           taut_step = {:cnf, st.next_step_id, refl.id, {:pos, eq_eq}, {:bool_eq, :left}}
           {st, taut} = add_aux_step(st, taut_step, MapSet.new([{:neg, eq}, {:pos, eq}]), 0)
           rewrite_constraint_side(st, taut, eq, s, t, :neg, cur, depth, given.guards)
@@ -5232,7 +5379,12 @@ defmodule Astraea.Prover do
       taut = MapSet.new([{:neg, phi}, {:pos, phi}])
 
       {st, taut} =
-        add_aux_step(st, {:cnf, st.next_step_id, refl.id, {:pos, phi_eq}, {:bool_eq, :left}}, taut, 0)
+        add_aux_step(
+          st,
+          {:cnf, st.next_step_id, refl.id, {:pos, phi_eq}, {:bool_eq, :left}},
+          taut,
+          0
+        )
 
       {:cont, st, [item_false, item_true]} =
         Enum.reduce([{:pos, "$true"}, {:neg, "$false"}], {:cont, st, []}, fn {case_pol, truth},
@@ -5422,7 +5574,10 @@ defmodule Astraea.Prover do
     if (spec? or pre?) and given.depth <= max_depth and MapSet.size(given.fvar_ids) > 0 do
       choice_heads = Map.keys(state.choice_axioms)
       given_with_fvars = Map.put(given, :fvars, clause_fvars(state.arena, given.lits))
-      {arena, candidates} = SpecialInstances.candidates(state.arena, given_with_fvars, choice_heads)
+
+      {arena, candidates} =
+        SpecialInstances.candidates(state.arena, given_with_fvars, choice_heads)
+
       state = %{state | arena: arena}
 
       each_inference(state, candidates, fn st, {var_id, terms} ->
@@ -5554,7 +5709,12 @@ defmodule Astraea.Prover do
         add_aux_step(state, {:choice, state.next_step_id, parts.pred, zi_id}, choice_clause, 1)
 
       {state, refl_item} =
-        add_aux_step(state, {:refl, state.next_step_id, parts.fz}, MapSet.new([{:pos, refl_eq}]), 1)
+        add_aux_step(
+          state,
+          {:refl, state.next_step_id, parts.fz},
+          MapSet.new([{:pos, refl_eq}]),
+          1
+        )
 
       {state, image_item} =
         add_aux_step(
@@ -6108,7 +6268,10 @@ defmodule Astraea.Prover do
       {state, clause_item, tracked_term_id}
     else
       {arena, tracked_inst} = Arena.subst_fvar(state.arena, tracked_term_id, rel)
-      {arena, new_lits} = subst_clause_lits(arena, clause_item.lits, rel, tracked_term_id, tracked_inst)
+
+      {arena, new_lits} =
+        subst_clause_lits(arena, clause_item.lits, rel, tracked_term_id, tracked_inst)
+
       {state, sub_item} = commit_aux_subst(%{state | arena: arena}, clause_item, rel, new_lits)
       {state, sub_item, tracked_inst}
     end
@@ -6154,7 +6317,7 @@ defmodule Astraea.Prover do
 
       {arena, next_fv, subst} =
         Enum.reduce(fvars, {state.arena, state.next_fvar_id, %{}}, fn {old_id, ty_id},
-                                                                     {ar, nf, sub} ->
+                                                                      {ar, nf, sub} ->
           {ar, new_fv} = Arena.mk_fvar(ar, nf, ty_id)
           {ar, nf + 1, Map.put(sub, old_id, new_fv)}
         end)
@@ -6276,7 +6439,10 @@ defmodule Astraea.Prover do
   defp any_parent_in_map?({:refl, _id, _t}, _map), do: false
   defp any_parent_in_map?({:axiom, _id, _c}, _map), do: false
   defp any_parent_in_map?({:symm, _id, p}, map), do: is_map_key(map, p)
-  defp any_parent_in_map?({:trans, _id, p1, p2}, map), do: is_map_key(map, p1) or is_map_key(map, p2)
+
+  defp any_parent_in_map?({:trans, _id, p1, p2}, map),
+    do: is_map_key(map, p1) or is_map_key(map, p2)
+
   defp any_parent_in_map?({:cong, _id, p, _eq, _arg}, map), do: is_map_key(map, p)
   defp any_parent_in_map?({:func_ext, _id, p, _fv, _ty}, map), do: is_map_key(map, p)
   defp any_parent_in_map?(step, map), do: Enum.any?(step_parents(step), &is_map_key(map, &1))
@@ -6333,7 +6499,13 @@ defmodule Astraea.Prover do
     {%{st | next_step_id: id + 1}, item}
   end
 
-  defp clause_item(%__MODULE__{} = state, id, %MapSet{map: lits_map} = lits, depth, guards \\ MapSet.new()) do
+  defp clause_item(
+         %__MODULE__{} = state,
+         id,
+         %MapSet{map: lits_map} = lits,
+         depth,
+         guards \\ MapSet.new()
+       ) do
     arena = state.arena
     num_lits = map_size(lits_map)
     need_skolem? = state.scoring_mode not in [:weight_first, :breadth_first]
@@ -7042,6 +7214,7 @@ defmodule Astraea.Prover do
 
   defp coop_snapshot(%__MODULE__{} = state) do
     passive_budget = max(state.coop_max_clauses - length(state.active), 0)
+
     best_passive =
       state.passive
       |> PassiveQueue.take_best(passive_budget)

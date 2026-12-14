@@ -7,6 +7,16 @@ changed, the measured effect and the commit. Benchmark claims follow
 
 ## [Unreleased]
 
+### Changed
+- `Prover.prove_clauses/3` raises the prover process's `min_bin_vheap_size` to 8M
+  words while the given-clause loop runs and restores it afterwards (options
+  `:gc_min_bin_vheap`, `:gc_min_heap`). Off-heap binaries and NIF resources made the
+  default binary virtual heap overflow every few hundred KB, and each overflow forced
+  a GC over the whole prover heap. Mac, `goal_standard`, fixed iteration counts,
+  `+S 1:1`: ITP048^1 5813 -> 2676 ms, NUM765^4 5485 -> 2712 ms, ITP124^1 3303 ->
+  2003 ms, LCL717^1 unchanged; identical searches. A larger `min_heap_size` on top
+  gives 1-3 % for 3-4x memory and stays off.
+
 ### Added
 - `scripts/astraea_axiom_curve.exs`: repeatable version of the Entry 021
   irrelevant-axiom experiment. Reduces a problem to the axioms cited by an
