@@ -18,6 +18,12 @@ changed, the measured effect and the commit. Benchmark claims follow
   gives 1-3 % for 3-4x memory and stays off. allegro, 1 core 60 s, paired with
   opt12b: Dev 204 vs 202 (+ITP048^1, which no opt12b run proves, +SEU705^1 noise;
   0 lost, 0 wrong), CASC-J13 244 = 244 (`81606961`, thesis log Entry 030).
+- Hot-loop helpers without protocol dispatch: `few_neg_eqs?/2` (early exit),
+  constant delayed-unification bounds instead of a `Keyword.merge/2` per candidate,
+  `:maps.intersect/2` in `relevant_subst/2`, single-pass `flex_filter/3`, and inlined
+  node access in `Terms`, `HeadIndex` and `Disagreement`. Identical searches, 0.5-3.4 %
+  less wall time at fixed iterations; allegro Dev 204 = 204 and CASC-J13 244 = 244
+  with identical solved sets (`f5a6c95d`, thesis log Entry 031).
 
 ### Added
 - `scripts/astraea_axiom_curve.exs`: repeatable version of the Entry 021

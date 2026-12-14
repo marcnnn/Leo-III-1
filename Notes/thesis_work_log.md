@@ -885,3 +885,21 @@ Question: can the BEAM JIT be tuned for Astraea's workload, or the hot path be r
   * CASC-J13: 244 / 400 for both, 244/244 proofs, 0 wrong, 0 errors; total wall on commonly solved problems 1680 s to 1632 s, median ratio 0.97 on those above 1 s.
   * Commonly solved Dev problems run in the same time (median ratio 1.00): most proofs are found before the heap is large enough for GC to matter.
 * **Verdict:** a cheap, safe change that roughly halves the cost per given clause on GC-bound problems and gains one Dev problem at 60 s, with no losses. It does not move the overall standing; JIT flags and SIMD are not where the remaining time is.
+
+## Entry 031: Pure-Elixir Hot-Loop Cleanups After the GC Fix (2026-12-14)
+
+Follow-up to Entry 030: what the compiler and JIT can still gain from source changes alone, without new Rust. Base `81606961`, change `f5a6c95d`. To find what calls the hot leaves, I sampled the prover's stack every 1 ms (`Process.info(pid, :current_stacktrace)`), which counts the time a function spends with its callees. In LCL717^1 the generic helpers on that path were `Enum.count` in `neg_eq_count/2` (11 % inclusive), `Enum.split_with` in `flex_filter/3` (8.7 %), `Keyword.merge/2` per delayed-unification candidate (2.7 %), and in ITP124^1 also `Map.filter/2` in `relevant_subst/2` (2.4 %).
+
+* **Changes.** `few_neg_eqs?/2` replaces `neg_eq_count(lits) < 2`: it walks the MapSet's key map and stops at the second negative equation. The delayed-unification bounds are a constant appended to the unify bounds; the keys are disjoint, so the result equals `Keyword.merge/2`. `relevant_subst/2` uses `:maps.intersect/2`, and `flex_filter/3` is a single `:lists.foldl/3`. Erlang inlines only within a module, so `Terms`, `HeadIndex` and `Disagreement` get a local, inlined `node/2` in place of the remote `Arena.get_node/2`.
+* **Mac, fixed iterations, identical searches** (same active and passive counts; median of 3, spread about 1 %):
+
+  | Problem | Iterations | `81606961` | `f5a6c95d` |
+  |---|---:|---:|---:|
+  | LCL717^1 | 700 | 4392 ms | 4244 ms (−3.4 %) |
+  | NUM765^4 | 700 | 2030 ms | 1989 ms (−2.0 %) |
+  | ITP124^1 | 1000 | 1604 ms | 1580 ms (−1.5 %) |
+  | ITP048^1 | 1500 | 2151 ms | 2128 ms (−1.1 %) |
+  | SEU705^1 | 1500 | 6232 ms | 6202 ms (−0.5 %) |
+
+* **allegro, paired runs** (setup as in Entry 030, `~/bench/results/opt12gc2_ab_60s` and `opt12gc2_casc_60s`): Dev 204 / 300 for both, identical solved sets, 0 wrong, 0 errors; the GC build's rerun matches its first run exactly (204, same set), so the Entry 030 result reproduces. CASC-J13 244 / 400 for both, identical sets; total wall on commonly solved problems 1632 s to 1617 s (1680 s for opt12b).
+* **Verdict:** about 1-3 % per given clause, no change in solved problems. The Elixir-level overhead left is small; the remaining time is in the arena NIFs themselves (`unify_with_constraints`, `subst_fvar`, per-node `get_node` at 48 ns), so further speed needs coarser native calls or fewer inferences, not compiler or JIT work.
